@@ -16,7 +16,7 @@ const production = [
   "socketDefaults", "socketUrl", "vaultPathAliasKey",
   "sharedbudget_dispose", "sharedbudget_resourceLimits", "sharedbudget_new",
   ...[
-    "attachVault", "clearPresence", "closeStore", "detachLocalVaultFromServer",
+    "attachVault", "clearEntryVersionsForPath", "clearPresence", "closeStore", "detachLocalVaultFromServer",
     "disposeSession", "drain", "getPresenceEntryIds", "getPresencePath", "hasInFlightSyncWork",
     "hasStore", "listBlockedSyncFiles", "listDeletedEntries", "listEntryVersionsForPath", "new",
     "previewDeletedEntry", "previewEntryVersionForPath", "purgeDeletedEntries",

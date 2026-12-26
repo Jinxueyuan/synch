@@ -1,4 +1,5 @@
 import { decodeId } from "../../src/server/db/do/uuid";
+import { getSubscriptionPlanPolicy } from "../../src/server/modules/subscription";
 import { testId } from "../helpers/uuid";
 import { mkdtempSync, readdirSync, rmSync, mkdirSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -34,9 +35,11 @@ describe("self-hosted Bun runtime: end-to-end sync", () => {
 		let owner: Awaited<ReturnType<typeof signUpAndCreateVault>> | undefined;
 		const previousExpiries = new Map<string, number>();
 		// Exercise the real env parser and entrypoint, including returning to the default.
-		for (const days of [1, 90, 30, 1]) {
+		// Local fork: self-hosted defaults to one year of version history.
+		const defaultDays = getSubscriptionPlanPolicy("self_hosted").limits.versionHistoryRetentionDays;
+		for (const days of [defaultDays, 90, 30, defaultDays]) {
 			const phase = previousExpiries.size;
-			const running = await bootSubprocessServer(dataDir, days === 1 ? {} : {
+			const running = await bootSubprocessServer(dataDir, days === defaultDays ? {} : {
 				VERSION_HISTORY_RETENTION_DAYS: String(days),
 			});
 			cleanup.defer(() => killAndWaitForExit(running.child));

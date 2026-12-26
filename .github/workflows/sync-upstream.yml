@@ -88,7 +88,7 @@ jobs:
           if [ "$open_issues" = "0" ]; then
             gh issue create \
               --title "Upstream merge conflict needs a manual fix" \
-              --body "$(printf 'The scheduled sync could not merge `upstream/%s` into `main`, so nothing was changed this run.\n\nConflicting files:\n%s\n\nResolve it once by hand, then close this issue. The workflow keeps trying daily and will not open duplicates.\n' "${UPSTREAM_BRANCH}" "${conflict_files:-unknown}")"
+              --body "$(printf 'The scheduled sync could not merge upstream/%s into main, so nothing was changed this run.\n\nConflicting files:\n%s\n\nResolve it once by hand, then close this issue. The workflow keeps trying daily and will not open duplicates.\n' "${UPSTREAM_BRANCH}" "${conflict_files:-unknown}")"
           fi
           exit 1
 
@@ -109,9 +109,9 @@ jobs:
           fi
 
           case "$mode" in
-            merge) target=main ;;
-            pr)    target=pr ;;
-            *)     if [ "$sensitive" = "true" ]; then target=pr; else target=main; fi ;;
+            merge) target="main" ;;
+            pr)    target="pr" ;;
+            *)     if [ "$sensitive" = "true" ]; then target="pr"; else target="main"; fi ;;
           esac
 
           echo "mode=${mode} sensitive=${sensitive} target=${target}"
@@ -150,7 +150,7 @@ jobs:
               echo "> **This sync includes database migrations.** Merging deploys the new code, but Cloudflare never applies D1 migrations on its own. Run \`pnpm -C apps/api db:migrate:cloudflare:community\` immediately after merging, otherwise the API answers \`unexpected server error\`."
               echo
               echo "New migration files:"
-              grep -E '^apps/api/drizzle/[^/]+\.sql$' "$RUNNER_TEMP/changed.txt" | sed 's/^/- `/; s/$/`/'
+              grep -E '^apps/api/drizzle/[^/]+\.sql$' "$RUNNER_TEMP/changed.txt" | sed 's/^/- /'
               echo
             fi
             echo "### Commits merged in"

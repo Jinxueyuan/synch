@@ -668,24 +668,25 @@ fn disposal_during_entry_lookup_rejects_history_before_opening_a_session() {
 
 #[test]
 fn clears_versions_for_a_live_entry_only() {
-    let host = Host::default();
+    let local = Host::default();
+    let sessions = TestSessions::default();
     assert_eq!(
         scope()
-            .clear_versions(&host, &host, "a".into())
+            .clear_versions(&local, &sessions, "a".into())
             .now_or_never()
             .unwrap(),
         Ok(2)
     );
     assert!(
         scope()
-            .clear_versions(&host, &host, "deleted".into())
+            .clear_versions(&local, &sessions, "deleted".into())
             .now_or_never()
             .unwrap()
             .is_err()
     );
     assert!(
         scope()
-            .clear_versions(&host, &host, "missing".into())
+            .clear_versions(&local, &sessions, "missing".into())
             .now_or_never()
             .unwrap()
             .is_err()
