@@ -1,0 +1,265 @@
+use super::*;
+use push::v2::payload::{ContentHost, Host, Uploaded};
+use sync_content::ports;
+
+#[derive(Clone, Copy, Default)]
+pub(super) enum StatSource {
+    #[default]
+    Full,
+    SizeOnly,
+    Unavailable,
+}
+
+#[derive(Default)]
+pub(super) struct Log {
+    pub sizes: RefCell<Vec<Option<f64>>>,
+    pub stages: RefCell<Vec<String>>,
+    pub progress: RefCell<Vec<crate::Progress>>,
+}
+
+pub(super) struct Session<'a> {
+    pub device: &'a Device,
+    pub live: Option<Rc<replica::Server>>,
+    pub writer: &'a Disk,
+}
+impl ports::Read for &Device {
+    async fn read(&self, p: &str) -> Result<Vec<u8>> {
+        self.reading.wait().await;
+        self.upload_reads.set(self.upload_reads.get() + 1);
+        let indexed = self.disk().indexed_path(p).ok_or("missing upload")?;
+        Ok(self.disk().writer.files.borrow()[&indexed].clone())
+    }
+}
+impl ports::Hash for &Device {
+    type Error = String;
+    type Bytes = Vec<u8>;
+    async fn hash(&self, b: Vec<u8>) -> Result<(String, Vec<u8>)> {
+        Ok((disk::hash(&b), b))
+    }
+}
+impl ports::Stages<String> for &Device {
+    type Transfer = ();
+    async fn begin(&self, _: &(), stage: &str) -> Result<()> {
+        if let Some(log) = &self.upload_log {
+            log.stages.borrow_mut().push(format!("{stage} started"));
+        }
+        Ok(())
+    }
+    fn end(&self, _: &(), stage: &str, ok: bool) -> Result<()> {
+        if let Some(log) = &self.upload_log {
+            let status = if ok { "completed" } else { "failed" };
+            log.stages.borrow_mut().push(format!("{stage} {status}"));
+        }
+        Ok(())
+    }
+}
+
+impl ContentHost for &Device {
+    type Crypto = TestCrypto;
+    fn invalid(m: &str) -> String {
+        m.into()
+    }
+    fn cipher(&self) -> &Cipher<TestCrypto> {
+        &self.disk().identity.as_ref().unwrap().cipher
+    }
+    fn observe(&self, _: &Self::Transfer, _: f64) {}
+}
+impl Host for &Device {
+    type Reservation = encrypted::Reservation;
+    async fn reserve(&self, bytes: f64) -> Result<Self::Reservation> {
+        self.disk().budget().request(bytes).await
+    }
+    async fn upload(
+        &self,
+        id: &str,
+        _: &str,
+        b: Vec<u8>,
+        _hold: crate::memory::Hold,
+        _: &Self::Transfer,
+    ) -> Result<Uploaded> {
+        if let Some(log) = &self.upload_log {
+            log.stages.borrow_mut().push("upload".into());
+        }
+        self.remote.uploads.set(self.remote.uploads.get() + 1);
+        self.remote.upload_gate.wait().await;
+        self.live.upload()?;
+        if self.live.quota_exceeded.get() {
+            return Ok(Uploaded::Quota);
+        }
+        self.remote.blobs.borrow_mut().insert(id.into(), b);
+        Ok(Uploaded::Ready)
+    }
+    fn retry_cache(&self) -> &crate::memory::RetryCache<Vec<u8>, String> {
+        &self.retry_cache
+    }
+}
+impl push::storage::Backend for Disk {
+    fn invalid(m: &str) -> String {
+        m.into()
+    }
+    fn entries(&self) -> &impl store::Tables<Error: Into<String>> {
+        self.tables()
+    }
+    async fn states(&self, ids: &[&str]) -> Result<Vec<Option<store::StateRow>>> {
+        self.gates.acceptance_read.wait().await;
+        store::states(self.tables(), ids).await
+    }
+}
+impl coordinator::Store for Disk {
+    type Error = String;
+    async fn owner(&self, p: &str) -> Result<Option<String>> {
+        store::entry_id_for_path(self.tables(), p.into()).await
+    }
+    async fn path(&self, id: &str) -> Result<Option<String>> {
+        store::path_for_entry(self.tables(), id.into()).await
+    }
+    fn stale(&self) -> String {
+        "stale".into()
+    }
+    fn changed(&self, e: &String) -> bool {
+        e == "stale"
+    }
+}
+impl workspace::Files for Disk {
+    type Error = String;
+    async fn hidden(&self, path: &str) -> Result<bool> {
+        Ok(self.hidden.contains(path))
+    }
+    async fn same(&self, a: &str, b: &str) -> Result<bool> {
+        Ok(self.spellings.same(a, b))
+    }
+    fn supports_aliases(&self) -> bool {
+        true
+    }
+    async fn lookup(&self, p: &str) -> Result<Option<String>> {
+        self.spellings.lookup.wait().await;
+        // The host may report the requested spelling. Verify ownership separately.
+        Ok(self.indexed_path(p).map(|_| p.into()))
+    }
+    async fn copy(&self, path: &str) -> Result<String> {
+        sync_vault_io::conflict_copy(&self.writer, path, TEST_TIME, "copy", async || {
+            Ok(self.writer.files.borrow()[path].clone())
+        })
+        .await
+    }
+    fn conflict(&self, id: &str, _: crate::Operation, _: &str, copy: Option<&str>) -> Result<()> {
+        self.trace
+            .push_copies
+            .borrow_mut()
+            .push((id.into(), copy.map(str::to_owned)));
+        Ok(())
+    }
+    fn rejected(&self, _: &push::commit::ServerRejection) -> String {
+        "rejected".into()
+    }
+}
+
+impl<'a> adapter::Host for Session<'a> {
+    type Error = String;
+    type Uploads = &'a Device;
+    type Store = Disk;
+    type Owners = Disk;
+    type Files = Disk;
+    type Writer = &'a Disk;
+    fn writer(&self) -> &Self::Writer {
+        &self.writer
+    }
+    fn owners(&self) -> &Disk {
+        self.writer
+    }
+    fn store(&self) -> &Disk {
+        self.writer
+    }
+    fn files(&self) -> &Disk {
+        self.writer
+    }
+    fn uploads(&self) -> &&'a Device {
+        &self.device
+    }
+    fn check_hidden(&self) -> bool {
+        !self.writer.hidden.is_empty()
+    }
+    async fn stat(&self, p: &str) -> Result<Option<Stat>> {
+        Ok(self
+            .writer
+            .stat_for(p)
+            .filter(|_| matches!(self.device.upload_stat.get(), StatSource::Full)))
+    }
+    async fn file_size(&self, p: &str) -> Result<Option<f64>> {
+        if matches!(self.device.upload_stat.get(), StatSource::SizeOnly) {
+            Ok(self.writer.stat_for(p).map(|s| s.size))
+        } else {
+            Ok(None)
+        }
+    }
+    fn transfer(&self, _: &str, size: Option<f64>) -> Result<()> {
+        if let Some(log) = &self.device.upload_log {
+            log.sizes.borrow_mut().push(size);
+        }
+        Ok(())
+    }
+    fn notify_blocked(&self) -> Result<()> {
+        self.device.live.notify_blocked()
+    }
+    fn event(
+        &self,
+        _: crate::Operation,
+        path: &str,
+        status: crate::diagnostics::files::FileStatus<'_>,
+    ) -> Result<()> {
+        if matches!(
+            status,
+            crate::diagnostics::files::FileStatus::FileSyncCompleted { .. }
+        ) {
+            self.device.completed_uploads.borrow_mut().push(path.into());
+        }
+        Ok(())
+    }
+    fn interrupted(&self) -> bool {
+        self.device.interrupted.get()
+    }
+    fn delay(&self, _: u32) -> futures_util::future::LocalBoxFuture<'_, ()> {
+        Box::pin(std::future::pending())
+    }
+    fn stalled(&self) -> String {
+        "stalled".into()
+    }
+    type Payload = Vec<Value>;
+    fn encode_v2(&self, rows: &[push::v2::WireMutation<'_>]) -> Result<Vec<Value>> {
+        rows.iter()
+            .map(|row| serde_json::to_value(row).map_err(|e| e.to_string()))
+            .collect()
+    }
+    async fn send(
+        &self,
+        request: crate::realtime::Request,
+        rows: Vec<Value>,
+    ) -> Result<Vec<push::commit::Reply>> {
+        use crate::realtime::{Request, V2Request};
+        assert_eq!(request, Request::V2(V2Request::CommitMany));
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|socket| socket.closed.get() != 0)
+        {
+            return Err("closed".into());
+        }
+        self.device.live.commit()?;
+        let remote = &self.device.remote;
+        remote.last_batch_size.set(rows.len());
+        let mut replies: Vec<_> = remote
+            .commit_batch(rows)
+            .into_iter()
+            .map(|r| serde_json::from_value(r).unwrap())
+            .collect();
+        if remote.reverse_replies.get() {
+            replies.reverse();
+        }
+        self.device.faults().hit(Point::ServerCommitted).await?;
+        remote.reply.wait().await;
+        if self.device.live.lose_reply.replace(false) {
+            return Err(live::REPLY_LOST.into());
+        }
+        Ok(replies)
+    }
+}

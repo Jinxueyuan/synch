@@ -1,10 +1,12 @@
 import { Notice, type Plugin } from "obsidian";
 
 import { t } from "../i18n";
+import { confirmDisconnectVault, confirmSignOut } from "./modals/confirm-modal";
 
 export interface SynchCommandController {
-  getAuthStatusLabel(): string;
-  getRemoteVaultStatusLabel(): string;
+  showAuthStatus(): Promise<void>;
+  showRemoteVaultStatus(): Promise<void>;
+  isChangingApiServer(): boolean;
   beginDeviceLogin(): Promise<void>;
   signOutDevice(): Promise<void>;
   createRemoteVaultFromPrompt(): Promise<void>;
@@ -12,7 +14,22 @@ export interface SynchCommandController {
   disconnectRemoteVault(): Promise<void>;
   openVersionHistoryPane(): Promise<void>;
   openConflictPane(): Promise<void>;
+  openSyncLogs(): void;
+  openDeletedFiles(): void;
+  isSyncEnabled(): boolean;
+  setSyncEnabled(enabled: boolean): Promise<void>;
   syncNow(): Promise<void>;
+}
+
+async function setSyncEnabledWithNotice(
+  controller: Pick<SynchCommandController, "setSyncEnabled">,
+  enabled: boolean,
+): Promise<void> {
+  try {
+    await controller.setSyncEnabled(enabled);
+  } catch {
+    new Notice(t(enabled ? "error.autoSyncResume" : "sync.pauseSaveFailed"));
+  }
 }
 
 export function registerSynchCommands(
@@ -22,80 +39,106 @@ export function registerSynchCommands(
   plugin.addCommand({
     id: "sync-now",
     name: t("sync.now"),
-    callback: async () => {
-      await controller.syncNow();
-    },
+    callback: () => controller.syncNow(),
   });
-
   plugin.addCommand({
-    id: "sign-in-on-this-device",
-    name: t("auth.signInOnThisDevice"),
-    callback: async () => {
-      await controller.beginDeviceLogin();
+    id: "stop-sync",
+    name: t("sync.stop"),
+    checkCallback: (checking) => {
+      if (!controller.isSyncEnabled()) {
+        return false;
+      }
+      if (!checking) {
+        void setSyncEnabledWithNotice(controller, false);
+      }
+      return true;
     },
   });
-
   plugin.addCommand({
-    id: "sign-out-on-this-device",
-    name: t("auth.signOut"),
-    callback: async () => {
-      await controller.signOutDevice();
+    id: "start-sync",
+    name: t("sync.start"),
+    checkCallback: (checking) => {
+      if (controller.isSyncEnabled()) {
+        return false;
+      }
+      if (!checking) {
+        void setSyncEnabledWithNotice(controller, true);
+      }
+      return true;
     },
   });
-
+  plugin.addCommand({
+    id: "open-sync-logs",
+    name: t("diagnostics.openCommand"),
+    callback: () => controller.openSyncLogs(),
+  });
+  plugin.addCommand({
+    id: "open-deleted-files",
+    name: t("deleted.header"),
+    callback: () => controller.openDeletedFiles(),
+  });
   plugin.addCommand({
     id: "show-auth-status",
     name: t("auth.showStatus"),
-    callback: () => {
-      new Notice(controller.getAuthStatusLabel());
-    },
+    callback: () => controller.showAuthStatus(),
   });
-
-  plugin.addCommand({
-    id: "create-vault",
-    name: t("vault.create"),
-    callback: async () => {
-      await controller.createRemoteVaultFromPrompt();
-    },
-  });
-
-  plugin.addCommand({
-    id: "connect-vault",
-    name: t("vault.connect"),
-    callback: async () => {
-      await controller.connectRemoteVaultFromPrompt();
-    },
-  });
-
-  plugin.addCommand({
-    id: "disconnect-vault",
-    name: t("vault.disconnect"),
-    callback: async () => {
-      await controller.disconnectRemoteVault();
-    },
-  });
-
   plugin.addCommand({
     id: "show-vault-status",
     name: t("vault.showStatus"),
-    callback: () => {
-      new Notice(controller.getRemoteVaultStatusLabel());
-    },
+    callback: () => controller.showRemoteVaultStatus(),
   });
-
   plugin.addCommand({
     id: "open-version-history",
     name: t("version.header"),
-    callback: async () => {
-      await controller.openVersionHistoryPane();
-    },
+    callback: () => controller.openVersionHistoryPane(),
   });
 
   plugin.addCommand({
     id: "open-conflicts",
     name: t("conflict.openPane"),
+    callback: () => controller.openConflictPane(),
+  });
+}
+
+/** Account mutations become available once the saved session has been checked. */
+export function registerSynchAccountCommands(plugin: Plugin, controller: SynchCommandController): void {
+  plugin.addCommand({
+    id: "sign-in-on-this-device",
+    name: t("auth.signInOnThisDevice"),
+    checkCallback: (checking) => {
+      if (controller.isChangingApiServer()) return false;
+      if (!checking) void controller.beginDeviceLogin();
+      return true;
+    },
+  });
+  plugin.addCommand({
+    id: "sign-out-on-this-device",
+    name: t("auth.signOut"),
     callback: async () => {
-      await controller.openConflictPane();
+      if (!(await confirmSignOut(plugin.app))) {
+        return;
+      }
+      await controller.signOutDevice();
+    },
+  });
+  plugin.addCommand({
+    id: "create-vault",
+    name: t("vault.create"),
+    callback: () => controller.createRemoteVaultFromPrompt(),
+  });
+  plugin.addCommand({
+    id: "connect-vault",
+    name: t("vault.connect"),
+    callback: () => controller.connectRemoteVaultFromPrompt(),
+  });
+  plugin.addCommand({
+    id: "disconnect-vault",
+    name: t("vault.disconnect"),
+    callback: async () => {
+      if (!(await confirmDisconnectVault(plugin.app))) {
+        return;
+      }
+      await controller.disconnectRemoteVault();
     },
   });
 }

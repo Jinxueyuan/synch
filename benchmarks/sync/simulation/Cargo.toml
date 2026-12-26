@@ -1,0 +1,12 @@
+[package]
+name = "sync-simulation"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sync-simulation-host = { path = "../../../simulation/host", features = ["api"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "async-await", "async-await-macro"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sync-runtime = { path = "../../../crates/sync-runtime", features = ["test-support"] }

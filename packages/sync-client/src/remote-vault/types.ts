@@ -17,15 +17,15 @@ export interface RemoteVaultRecord {
   name: string;
   activeKeyVersion: number;
   createdAt: string;
+  storageUsedBytes?: number;
+  storageLimitBytes?: number;
 }
 
-export interface RemoteVaultKeyWrapperRecord {
+export interface RemoteVaultKeyWrapperRecord extends RemoteVaultKeyWrapper {
   id: string;
   vaultId: string;
   keyVersion: number;
-  kind: "password" | "member" | "recovery";
   userId: string | null;
-  envelope: RemoteVaultKeyEnvelope;
   createdAt: string;
   revokedAt: string | null;
 }
@@ -52,7 +52,8 @@ export interface RemoteVaultSessionSummary {
 }
 
 export interface RemoteVaultSession {
-  summary: RemoteVaultSessionSummary;
+  // Reopening a local connection only needs the persisted vault ID and key.
+  summary: RemoteVaultSessionSummary | { vaultId: string; vaultName?: undefined };
   remoteVaultKey: Uint8Array;
 }
 

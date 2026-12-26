@@ -1,24 +1,46 @@
+import { useNavigate } from "@tanstack/react-router";
+import { Check, Plus, RefreshCw01 } from "@untitledui/icons";
+import { Button } from "@/components/ui/button";
+import { Badge } from "@/components/ui/badge";
+import { DialogTitle, DialogFooter } from "@/components/ui/dialog";
 import { VaultActions } from "../components/vault-actions";
 import { VaultIcon } from "../components/vault-icon";
 import { VaultSetup } from "../components/vault-setup";
 import { AccountMenu } from "../components/account-menu";
 import { ManagementHeader } from "../components/management-header";
 import { useCallback, useEffect, useRef, useState } from "react";
-import { Brand, LoadingSkeleton, Modal, Status, type StatusValue } from "../components/common";
+import {
+  FluidList,
+  LoadingSkeleton,
+  Modal,
+  Status,
+  useFluidListItem,
+  type StatusValue,
+} from "../components/common";
 import {
   CreateVaultDialog,
   DeleteVaultDialog,
   loadVaultCrypto,
 } from "../components/vault-dialogs";
-import { ApiError, getSession, request, signOut, type User } from "../lib/api";
+import { ApiError, errorMessage, getSession, request, type User } from "../lib/api";
 import { localUrl, signIn } from "../lib/navigation";
+import { cn } from "@/lib/utils";
+import { fontWeights } from "@/lib/font-weight";
+import { typeClass } from "@/lib/size-context";
 import {
   canManage,
-  organizationPath,
-  type Organization,
+  formatBytes,
+  isUpgradeablePlan,
+  isSelfHosted,
+  organizationBillingUrl,
+  preferredOrganization,
+  rememberOrganization,
+  type OrganizationPlan,
   type OrganizationSummary,
 } from "../lib/organizations";
 import type { PageProps } from "../lib/i18n";
+
+export type DeletionStatus = "deleted" | "queued" | "running" | "failed";
 
 export interface Vault {
   id: string;
@@ -26,11 +48,296 @@ export interface Vault {
   organizationId: string;
   createdAt: string;
   deletionStatus?: string | null;
-  deletionError?: string | null;
+  storageUsedBytes?: number;
+  storageLimitBytes?: number;
 }
+
+function deletionMessage(status: string) {
+  switch (status) {
+    case "queued":
+    case "running":
+    case "failed":
+      return "deletionRunning";
+    default:
+      return "deletionUnknown";
+  }
+}
+
 const isDeleting = (vault: Vault) =>
-  vault.deletionStatus === "queued" || vault.deletionStatus === "running";
-export function VaultsPage({ t, locale }: PageProps<"vaults">) {
+  Boolean(vault.deletionStatus);
+
+function planLabel(plan: OrganizationPlan, t: PageProps<"vaults">["t"]): string {
+  switch (plan.id) {
+    case "free":
+      return t("planFree");
+    case "starter":
+      return t("planStarter");
+    case "plus":
+      return t("planPlus");
+    default:
+      return plan.name;
+  }
+}
+
+function vaultStorageLimit(vault: Vault, plan?: OrganizationPlan): number {
+  return vault.storageLimitBytes && vault.storageLimitBytes > 0
+    ? vault.storageLimitBytes
+    : (plan?.limits.storageLimitBytes ?? 0);
+}
+
+function QuotaSummaryBar({
+  plan,
+  activeVaults,
+  billingUrl,
+  t,
+}: {
+  plan?: OrganizationPlan;
+  activeVaults: Vault[];
+  billingUrl: string | null;
+  t: PageProps<"vaults">["t"];
+}) {
+  const totalStorageUsedBytes = activeVaults.reduce(
+    (sum, vault) => sum + (vault.storageUsedBytes ?? 0),
+    0,
+  );
+  const usageClass = cn(typeClass("caption", "compact"), "text-muted-foreground tabular-nums");
+  const used = formatBytes(totalStorageUsedBytes);
+  if (!plan) {
+    if (!activeVaults.length || activeVaults.some(vault => vault.storageUsedBytes === undefined)) return null;
+    return <p className={cn(usageClass, "mb-4")}>{t("storageUsed", { used })}</p>;
+  }
+
+  const label = planLabel(plan, t);
+  const vaultLimit = plan.limits.syncedVaults;
+  const activeVaultCount = activeVaults.length;
+  // Storage is capped per vault. A combined total has no shared quota.
+  const storageLimitBytes = activeVaultCount === 1
+    ? vaultStorageLimit(activeVaults[0], plan)
+    : 0;
+  const vaultSummary = vaultLimit > 0
+    ? t(vaultLimit === 1 ? "vaultCount" : "vaultCountPlural", {
+        used: activeVaultCount,
+        limit: vaultLimit,
+      })
+    : t(activeVaultCount === 1 ? "vaultCountUnlimited" : "vaultCountUnlimitedPlural", {
+        used: activeVaultCount,
+      });
+  const storagePercent = storageLimitBytes > 0
+    ? Math.min(100, Math.max(0, Math.round((totalStorageUsedBytes / storageLimitBytes) * 100)))
+    : 0;
+  const storageSummary = storageLimitBytes > 0
+    ? t("storageOf", { used, limit: formatBytes(storageLimitBytes) })
+    : t("storageUsed", { used });
+  const upgradeable = isUpgradeablePlan(plan);
+
+  return (
+    <section
+      aria-label={t("quotaSummaryLabel")}
+      className="mb-6 flex flex-col gap-3 rounded-xl border border-border bg-muted/40 px-4 py-3 sm:flex-row sm:items-center sm:justify-between"
+    >
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
+        <span
+          className={cn(
+            typeClass("caption", "compact"),
+            "inline-flex items-center rounded-md border border-border bg-background px-2 py-0.5 text-foreground",
+          )}
+          style={{ fontVariationSettings: fontWeights.semibold }}
+        >
+          {label}
+        </span>
+        <span className={usageClass}>{vaultSummary}</span>
+        <span className="hidden select-none text-border sm:inline" aria-hidden="true">
+          ·
+        </span>
+        <div className="flex items-center gap-2.5">
+          {storageLimitBytes > 0 && (
+            <div
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={storagePercent}
+              aria-label={storageSummary}
+              className="h-[3px] w-20 overflow-hidden rounded-full bg-border"
+            >
+              <div
+                className="h-full rounded-full bg-foreground transition-[width]"
+                style={{ width: `${storagePercent}%` }}
+              />
+            </div>
+          )}
+          <span className={usageClass}>{storageSummary}</span>
+        </div>
+      </div>
+      {billingUrl && (
+        <div className="flex shrink-0 items-center gap-3">
+          {upgradeable ? (
+            <>
+              <a
+                href={billingUrl}
+                className={cn(
+                  typeClass("caption", "compact"),
+                  "text-muted-foreground transition-colors hover:text-foreground",
+                )}
+                style={{ fontVariationSettings: fontWeights.semibold }}
+              >
+                {t("billing")}
+              </a>
+              <Button variant="primary" size="compact" asChild>
+                <a href={billingUrl}>{t("upgradeToPlus")}</a>
+              </Button>
+            </>
+          ) : (
+            <Button variant="tertiary" size="compact" asChild>
+              <a href={billingUrl}>{t("manageBilling")}</a>
+            </Button>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
+function VaultRow({
+  index,
+  vault,
+  createdLabel,
+  storageLabel,
+  t,
+  actionsDisabled,
+  onDelete,
+}: {
+  index: number;
+  vault: Vault;
+  createdLabel: string;
+  storageLabel: string | null;
+  t: PageProps<"vaults">["t"];
+  actionsDisabled: boolean;
+  onDelete: () => void;
+}) {
+  const { ref, isActive } = useFluidListItem(index);
+  const iconTone = vault.deletionStatus ? "warning" : "default";
+  const [copyFeedback, setCopyFeedback] = useState<
+    "idle" | "copied" | "failed"
+  >("idle");
+  const copyTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    };
+  }, []);
+
+  async function copyVaultId() {
+    const copied = await navigator.clipboard
+      ?.writeText(vault.id)
+      .then(() => true, () => false);
+    if (copyTimer.current !== null) window.clearTimeout(copyTimer.current);
+    setCopyFeedback(copied ? "copied" : "failed");
+    copyTimer.current = window.setTimeout(() => setCopyFeedback("idle"), 2000);
+  }
+
+  return (
+    <article
+      ref={ref}
+      data-fluid-hover-index={index}
+      className="relative z-10 flex items-center gap-2.5 px-3 py-1.5"
+    >
+      <VaultIcon size="sm" active={isActive} tone={iconTone} />
+      <div className="grid min-w-0 flex-1 gap-0.5 wrap-anywhere">
+        <h2
+          className={cn(typeClass("subtitle", "compact"), "text-foreground")}
+          style={{ fontVariationSettings: fontWeights.semibold }}
+        >
+          {vault.name}
+        </h2>
+        <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+          <p
+            className={cn(
+              typeClass("caption", "compact"),
+              "text-muted-foreground tabular-nums",
+            )}
+          >
+            {storageLabel ? `${createdLabel} · ${storageLabel}` : createdLabel}
+          </p>
+          {vault.deletionStatus && (
+            <Badge
+              variant="dot"
+              size="compact"
+              color="amber"
+            >
+              {t(deletionMessage(vault.deletionStatus))}
+            </Badge>
+          )}
+        </div>
+      </div>
+      <div className="flex shrink-0 items-center gap-2">
+        {copyFeedback !== "idle" && (
+          <span
+            role="status"
+            aria-live="polite"
+            className={cn(
+              typeClass("caption", "compact"),
+              "inline-flex items-center gap-1 whitespace-nowrap",
+              copyFeedback === "failed"
+                ? "text-destructive"
+                : "text-[color:var(--success)]",
+            )}
+          >
+            {copyFeedback !== "failed" && (
+              <Check width={13} height={13} strokeWidth={2} aria-hidden="true" />
+            )}
+            <span>
+              {t(copyFeedback === "copied" ? "vaultIdCopied" : "copyFailed")}
+            </span>
+          </span>
+        )}
+        <VaultActions
+          name={vault.name}
+          t={t}
+          disabled={actionsDisabled}
+          onCopyId={() => void copyVaultId()}
+          onDelete={onDelete}
+        />
+      </div>
+    </article>
+  );
+}
+
+type VaultsProps = PageProps<"vaults"> & {
+  organizationId: string | null;
+};
+type OpenOrganization = (id: string, replace?: boolean) => void;
+
+export function VaultsRoute(props: VaultsProps) {
+  const navigate = useNavigate();
+  const openOrganization: OpenOrganization = useCallback(
+    (id, replace = false) => {
+      void navigate({
+        to: "/o/$organizationId/vaults",
+        params: { organizationId: id },
+        search: { lang: props.locale },
+        replace,
+      });
+    },
+    [navigate, props.locale],
+  );
+  return (
+    <VaultsPage
+      key={JSON.stringify([props.organizationId, props.locale])}
+      {...props}
+      openOrganization={openOrganization}
+    />
+  );
+}
+
+export function VaultsPage({
+  t,
+  locale,
+  organizationId,
+  openOrganization,
+}: VaultsProps & {
+  openOrganization: OpenOrganization;
+}) {
   const [user, setUser] = useState<User | null>(null);
   const [organizations, setOrganizations] = useState<OrganizationSummary[]>([]);
   const [vaults, setVaults] = useState<Vault[]>([]);
@@ -41,11 +348,13 @@ export function VaultsPage({ t, locale }: PageProps<"vaults">) {
   const [status, setStatus] = useState<StatusValue>({ message: "" });
   const [creating, setCreating] = useState<OrganizationSummary | null>(null);
   const [deleting, setDeleting] = useState<Vault | null>(null);
+  const [deletingAccount, setDeletingAccount] = useState(false);
   const [connecting, setConnecting] = useState<string | null>(null);
-  const [loggingOut, setLoggingOut] = useState(false);
+  const pendingDeletions = useRef(new Map<string, string>());
   const activeRequest = useRef<AbortController | null>(null);
+
   const loadVaults = useCallback(
-    async (successMessage?: string, background = false) => {
+    async (viewer: User, feedback?: StatusValue, background = false) => {
       activeRequest.current?.abort();
       const controller = new AbortController();
       activeRequest.current = controller;
@@ -63,36 +372,50 @@ export function VaultsPage({ t, locale }: PageProps<"vaults">) {
         if (controller.signal.aborted) return;
         const visible = result.organizations.filter(canManage);
 
-        const details = await Promise.all(
-          visible.map((item) => request<Organization>(organizationPath(item.id), options)),
-        );
-        if (controller.signal.aborted) return;
-        const managed = details.filter(canManage);
-        let items: Vault[] = [];
-        if (managed.length > 0) {
-          const result = await request<{ vaults: Vault[] }>(
-            "/v1/vaults?includeDeleting=true",
+        setOrganizations(visible);
+        const selected = visible.find((item) => item.id === organizationId);
+        if (organizationId === null && visible.length) {
+          const fallback = preferredOrganization(visible, viewer.id);
+          openOrganization(fallback.id, true);
+          return;
+        }
+        let completedMessage = "";
+        if (selected) {
+          rememberOrganization(viewer.id, selected.id);
+          const query = new URLSearchParams({
+            organizationId: selected.id,
+            includeDeleting: "true",
+          });
+          const { vaults } = await request<{ vaults: Vault[] }>(
+            `/v1/vaults?${query}`,
             options,
           );
           if (controller.signal.aborted) return;
-          const managedIds = new Set(managed.map((item) => item.id));
-          items = result.vaults.filter((vault) => managedIds.has(vault.organizationId));
+          const visibleVaults = vaults.filter((vault) => vault.organizationId === selected.id);
+          const visibleIds = new Set(visibleVaults.map((vault) => vault.id));
+          completedMessage = [...pendingDeletions.current]
+            .filter(([id]) => !visibleIds.has(id))
+            .map(([, name]) => t("vaultDeleted", { name }))
+            .join(" ");
+          pendingDeletions.current = new Map(
+            visibleVaults.filter(isDeleting).map((vault) => [vault.id, vault.name]),
+          );
+          setVaults(visibleVaults);
+        } else {
+          setVaults([]);
         }
-        setOrganizations(managed);
-        setVaults(items);
         setLoaded(true);
         setRefreshRequired(false);
-        setStatus({
-          message: successMessage ?? "",
-        });
+        setStatus(completedMessage ? { message: completedMessage, tone: "success" } : feedback ?? { message: "" });
       } catch (error) {
         if (!controller.signal.aborted) {
-          if (successMessage) setRefreshRequired(true);
+          if (feedback) setRefreshRequired(true);
           setStatus({
-            message:
-              successMessage
-                ? `${successMessage} ${t("refreshFailed")}`
-                : error instanceof ApiError ? error.message : t("apiUnavailable"),
+            message: feedback
+              ? `${feedback.message} ${t("refreshFailed")}`
+              : error instanceof ApiError
+                ? errorMessage(error, t("apiUnavailable"), locale)
+                : t("apiUnavailable"),
             tone: "error",
           });
         }
@@ -100,8 +423,9 @@ export function VaultsPage({ t, locale }: PageProps<"vaults">) {
         if (!controller.signal.aborted) setLoading(false);
       }
     },
-    [t],
+    [t, locale, organizationId, openOrganization],
   );
+
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
@@ -114,7 +438,7 @@ export function VaultsPage({ t, locale }: PageProps<"vaults">) {
           return;
         }
         setUser(session.user);
-        await loadVaults();
+        await loadVaults(session.user);
       })
       .catch(() => {
         if (!controller.signal.aborted) {
@@ -127,35 +451,34 @@ export function VaultsPage({ t, locale }: PageProps<"vaults">) {
       activeRequest.current?.abort();
     };
   }, [t, locale, loadVaults, retry]);
+
+  const dialogOpen = Boolean(creating || deleting || deletingAccount || connecting !== null);
+  const refreshDelay = vaults.some((vault) => isDeleting(vault) && vault.deletionStatus !== "failed")
+    ? 2500
+    : vaults.some(isDeleting) ? 60_000 : null;
   useEffect(() => {
-    if (loading || creating || deleting || connecting !== null || !vaults.some(isDeleting)) return;
-    const timer = setTimeout(() => void loadVaults(undefined, true), 2500);
-    return () => clearTimeout(timer);
-  }, [vaults, loading, creating, deleting, connecting, loadVaults]);
-  useEffect(() => {
-    // Returning from Obsidian can add a vault created in the plugin.
-    if (!loaded || loading || creating || deleting || connecting !== null) return;
-    const refreshOnReturn = () => void loadVaults(undefined, true);
-    window.addEventListener("focus", refreshOnReturn);
-    return () => window.removeEventListener("focus", refreshOnReturn);
-  }, [loaded, loading, creating, deleting, connecting, loadVaults]);
-  async function logout() {
-    if (loggingOut) return;
-    setLoggingOut(true);
-    try {
-      await signOut(t("unableToSignOut"));
-      signIn(locale);
-    } catch (error) {
-      setStatus({
-        message:
-          error instanceof ApiError ? error.message : t("apiUnavailable"),
-        tone: "error",
-      });
-      setLoggingOut(false);
-    }
-  }
-  const firstVault = loaded && organizations.length > 0 && vaults.length === 0;
+    if (!user || !loaded || loading || dialogOpen) return;
+    const refresh = () => void loadVaults(user, undefined, true);
+    // Obsidian may have created a vault while this page was in the background.
+    window.addEventListener("focus", refresh);
+    const timer = refreshDelay !== null ? window.setTimeout(refresh, refreshDelay) : undefined;
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.clearTimeout(timer);
+    };
+  }, [user, loaded, loading, dialogOpen, refreshDelay, loadVaults]);
+
+  const organization = organizations.find((item) => item.id === organizationId);
+  const firstVault =
+    loaded && organization && organizations.length === 1 && vaults.length === 0;
   const showSkeleton = loading && !loaded;
+  const activeVaults = vaults.filter((vault) => !isDeleting(vault));
+  const selfHosted = isSelfHosted(organization);
+  const plan = selfHosted ? undefined : organization?.plan;
+  const vaultLimit = plan?.limits.syncedVaults ?? 0;
+  const atVaultLimit = vaultLimit > 0 && activeVaults.length >= vaultLimit;
+  const billingUrl = organizationBillingUrl(organization, locale);
+
   function createdDate(vault: Vault) {
     const date = new Date(vault.createdAt);
     const formatted = Number.isNaN(date.getTime())
@@ -167,131 +490,218 @@ export function VaultsPage({ t, locale }: PageProps<"vaults">) {
         }).format(date);
     return t("created", { date: formatted });
   }
+
+  function vaultStorageLabel(vault: Vault): string | null {
+    if (vault.storageUsedBytes === undefined && !plan) return null;
+    const used = formatBytes(vault.storageUsedBytes ?? 0);
+    const limit = selfHosted ? 0 : vaultStorageLimit(vault, plan);
+    return limit > 0 ? `${used} / ${formatBytes(limit)}` : used;
+  }
+
   return (
     <>
-      <main className={`page page--wide management-page vaults-page${firstVault ? " vaults-page--empty" : ""}`}>
-        <div className="topbar management-topbar">
-          <Brand />
-          {user && (
-            <AccountMenu user={user} t={t} busy={loggingOut} onSignOut={() => void logout()} />
-          )}
-        </div>
-        <ManagementHeader title={t(firstVault ? "setupTitle" : "title")} subtitle={firstVault ? t("setupIntro") : undefined}>
-          {status.message && <div className="management-header-feedback">
-            {(!firstVault || status.tone || loading) && <Status {...status} className="status--bar" />}
-            {status.tone === "error" && !loading && (
-              <button
+      <header className="flex min-h-11 w-full items-start gap-2 px-4 py-2">
+        {user && (
+          <AccountMenu
+            user={user}
+            t={t}
+            locale={locale}
+            disabled={!loaded && (loading || (organizationId === null && organizations.length > 0))}
+            onDeletionOpenChange={setDeletingAccount}
+            organizations={organizations}
+            selectedId={organizationId}
+            onSelect={openOrganization}
+            settings={
+              organization && {
+                label: t("organizations"),
+                open: () =>
+                  location.assign(
+                    localUrl("/organizations", locale, {
+                      organizationId: organization.id,
+                    }),
+                  ),
+              }
+            }
+          />
+        )}
+      </header>
+      <main className="mx-auto flex w-full min-w-0 flex-1 flex-col px-4 sm:px-6 max-w-3xl pt-3 pb-8 sm:pt-5 sm:pb-12">
+        <ManagementHeader
+          title={t(firstVault ? "setupTitle" : "title")}
+          actions={
+            organization &&
+            loaded && (
+              <Button
+                leadingIcon={Plus}
                 type="button"
-                className="management-link"
-                onClick={() => user ? void loadVaults() : setRetry((value) => value + 1)}
+                variant={atVaultLimit ? "secondary" : "primary"}
+                disabled={loading || refreshRequired || atVaultLimit}
+                title={
+                  atVaultLimit && organization.plan
+                    ? t("vaultLimitReached", { plan: planLabel(organization.plan, t) })
+                    : undefined
+                }
+                onClick={() => {
+                  if (atVaultLimit) return;
+                  setCreating(organization);
+                  void loadVaultCrypto().catch(() => {});
+                }}
               >
-                {t("retry")}
-              </button>
-            )}
-          </div>}
+                {t("createVault")}
+              </Button>
+            )
+          }
+        >
+          {status.message && (
+            <div
+              className={cn(
+                "flex flex-wrap items-center gap-2.5",
+                firstVault && "justify-center",
+              )}
+            >
+              <Status {...status} />
+              {status.tone === "error" && !loading && (
+                <Button
+                  type="button"
+                  variant="tertiary"
+                  size="compact"
+                  leadingIcon={RefreshCw01}
+                  onClick={() =>
+                    user
+                      ? void loadVaults(user)
+                      : setRetry((value) => value + 1)
+                  }
+                >
+                  {t("retry")}
+                </Button>
+              )}
+            </div>
+          )}
         </ManagementHeader>
+
         {firstVault && <VaultSetup t={t} email={user?.email ?? ""} />}
-        {!firstVault && <section id="vault-list" className="vault-list" aria-busy={loading}>
-          {showSkeleton && <LoadingSkeleton />}
-          {!showSkeleton && organizations.map((organization) => {
-            const organizationVaults = vaults.filter((vault) => vault.organizationId === organization.id);
-            return (
-              <section key={organization.id} className="vault-organization" aria-labelledby={`organization-${organization.id}`}>
-                <div className="vault-organization-header">
-                  <h2 id={`organization-${organization.id}`} className="vault-organization-name">
-                    <a className="vault-organization-link" title={t("manageOrganization", { name: organization.name })} href={localUrl("/organizations", locale, { organizationId: organization.id })}>
-                      <span>{organization.name}</span>
-                      <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" strokeLinejoin="round">
-                        <path d="M7 17 17 7M7 7h10v10" />
-                      </svg>
-                    </a>
-                  </h2>
-                  <div className="vault-organization-actions">
-                    <button
-                      id={`create-vault-${organization.id}`}
-                      type="button"
-                      className="btn btn--primary btn--compact"
-                      disabled={loading || refreshRequired || !canManage(organization)}
-                      onClick={() => {
-                        setCreating(organization);
-                        void loadVaultCrypto().catch(() => {});
-                      }}
-                    >
-                      <span aria-hidden="true">＋</span> {t("createVault")}
-                    </button>
-                  </div>
+
+        {!firstVault && organization && loaded && organization.plan && (
+          <QuotaSummaryBar
+            plan={plan}
+            activeVaults={activeVaults}
+            billingUrl={billingUrl}
+            t={t}
+          />
+        )}
+
+        {!firstVault && (
+          <section
+            id="vault-list"
+            className="grid min-w-0 gap-6 sm:gap-8"
+            aria-busy={loading}
+          >
+            {showSkeleton && <LoadingSkeleton />}
+            {organization &&
+              loaded &&
+              (vaults.length > 0 ? (
+                <div className="-mx-3">
+                  <FluidList>
+                    {vaults.map((vault, index) => (
+                      <VaultRow
+                        key={vault.id}
+                        index={index}
+                        vault={vault}
+                        createdLabel={createdDate(vault)}
+                        storageLabel={vaultStorageLabel(vault)}
+                        t={t}
+                        actionsDisabled={
+                          loading || refreshRequired || isDeleting(vault)
+                        }
+                        onDelete={() => setDeleting(vault)}
+                      />
+                    ))}
+                  </FluidList>
                 </div>
-                <div className="vault-list">
-                  {organizationVaults.map((vault) => (
-                    <article key={vault.id} className={`vault-card${vault.deletionStatus === "failed" ? " vault-card--failed" : ""}`}>
-                      <VaultIcon />
-                      <div className="vault-info">
-                        <h3 className="vault-name">{vault.name}</h3>
-                        <p className="vault-meta">{createdDate(vault)}</p>
-                        {vault.deletionStatus && (
-                          <p className={`vault-deletion-status access-status ${vault.deletionStatus === "failed" ? "access-status--revoked" : "access-status--pending_key"}`}>
-                            {t("deletionStatus", { status: vault.deletionStatus })}
-                          </p>
-                        )}
-                        {vault.deletionError && (
-                          <p className="form-error">{vault.deletionError}</p>
-                        )}
-                      </div>
-                      {canManage(organization) && (
-                        <VaultActions
-                          name={vault.name}
-                          t={t}
-                          disabled={loading || refreshRequired || isDeleting(vault)}
-                          onDelete={() => setDeleting(vault)}
-                        />
-                      )}
-                    </article>
-                  ))}
-                  {!organizationVaults.length && <p className="vault-organization-empty">{t("emptyOrganization")}</p>}
-                </div>
-              </section>
-            );
-          })}
-        </section>}
-        {loaded && !showSkeleton && !organizations.length && (
-          <div className="vaults-access-empty">
-            <h2 className="empty-guide-title">{t("noManagedOrganization")}</h2>
-            <p>{t("noManagedOrganizationHelp")}</p>
-          </div>
+              ) : (
+                <p className={cn(typeClass("body", "compact"), "text-muted-foreground")}>
+                  {t("emptyOrganization")}
+                </p>
+              ))}
+          </section>
+        )}
+
+        {loaded && !organization && (organizationId !== null || !organizations.length) && (
+          <section className="grid justify-items-center gap-2 p-5 text-center">
+            <div className="grid max-w-md gap-1.5">
+              <h2
+                className={cn(typeClass("title", "compact"), "text-foreground")}
+                style={{ fontVariationSettings: fontWeights.semibold }}
+              >
+                {t(organizationId === null ? "noManagedOrganization" : "organizationUnavailable")}
+              </h2>
+              <p className={cn(typeClass("body", "compact"), "text-muted-foreground")}>
+                {t(organizations.length ? "chooseOrganizationHelp" : "noManagedOrganizationHelp")}
+              </p>
+            </div>
+          </section>
         )}
       </main>
-      {creating && (
+
+      {creating && user && (
         <CreateVaultDialog
+          locale={locale}
           t={t}
           organizationId={creating.id}
           onClose={() => setCreating(null)}
           onSuccess={(name) => {
             setCreating(null);
             setConnecting(name);
-            void loadVaults(t("createdVault", { name }));
+            void loadVaults(user, { message: t("createdVault", { name }), tone: "success" });
           }}
         />
       )}
+
       {connecting !== null && (
-        <Modal id="connect-guide" busy={false} title={t("setupConnectTitle", { name: connecting })} onClose={() => setConnecting(null)}>
-          <div className="dialog-body">
-            <h2 className="dialog-title">{t("setupConnectTitle", { name: connecting })}</h2>
-            <p className="vault-setup-intro">{t("setupConnectIntro")}</p>
-            <VaultSetup t={t} email={user?.email ?? ""} vaultName={connecting} />
+        <Modal
+          id="connect-guide"
+          busy={false}
+          title={t("setupConnectTitle", { name: connecting })}
+          onClose={() => setConnecting(null)}
+        >
+          <div className="mb-4 grid min-w-0 gap-3">
+            <div className="grid gap-1.5 pr-7">
+              <DialogTitle>
+                {t("setupConnectTitle", { name: connecting })}
+              </DialogTitle>
+              <p className={cn(typeClass("body", "compact"), "text-muted-foreground")}>
+                {t("setupConnectIntro")}
+              </p>
+            </div>
+            <VaultSetup
+              t={t}
+              email={user?.email ?? ""}
+              vaultName={connecting}
+            />
           </div>
-          <div className="dialog-footer">
-            <button type="button" className="btn btn--secondary btn--compact" onClick={() => setConnecting(null)}>{t("setupClose")}</button>
-          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="secondary"
+              onClick={() => setConnecting(null)}
+            >
+              {t("setupClose")}
+            </Button>
+          </DialogFooter>
         </Modal>
       )}
-      {deleting && (
+
+      {deleting && user && (
         <DeleteVaultDialog
+          locale={locale}
           t={t}
           vault={deleting}
           onClose={() => setDeleting(null)}
-          onSuccess={(name) => {
+          onSuccess={(name, result) => {
+            if (result !== "deleted") pendingDeletions.current.set(deleting.id, name);
             setDeleting(null);
-            void loadVaults(t("queuedForDeletion", { name }));
+            const message = result === "deleted" ? "vaultDeleted" : "vaultDeletionInProgress";
+            void loadVaults(user, { message: t(message, { name }), tone: result === "deleted" ? "success" : undefined });
           }}
         />
       )}

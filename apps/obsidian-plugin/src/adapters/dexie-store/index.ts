@@ -12,12 +12,17 @@ import {
 } from "./local-vault";
 import { toSyncConnection } from "./mappers";
 import { DexieSyncStore } from "./store";
-import type { SyncConnection, SyncStore } from "@synch/sync-client/store";
+import type { SyncConnection, SyncStore } from "@synch/sync-runtime/store";
 
 export async function createDexieSyncStore(plugin: Plugin): Promise<SyncStore> {
   const store = new DexieSyncStore(getOrCreateLocalVaultId(plugin));
-  await store.initialize();
-  return store;
+  try {
+    await store.initialize();
+    return store;
+  } catch (error) {
+    await store.close();
+    throw error;
+  }
 }
 
 export async function clearDexieSyncStore(plugin: Plugin): Promise<void> {

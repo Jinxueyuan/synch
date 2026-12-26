@@ -1,13 +1,18 @@
+import { testId } from "../helpers/uuid";
 import { describe, expect, it } from "vitest";
 import { env } from "cloudflare:workers";
+import { createScheduledController } from "cloudflare:test";
+import { SHARING_REFRESH_CRON } from "../../src/deploy/runtimes/cloudflare/sharing-refresh";
+import { blobObjectKey } from "../../src/server/platform/blob/object-key";
 import { eq } from "drizzle-orm";
 
-import { createDb } from "../../src/db/client";
-import * as schema from "../../src/db/d1";
-import { createRuntimeApp } from "../../src/runtime";
-import { DrizzleVaultStore } from "../../src/vault/adapters/outbound/drizzle-vault-store";
+import { createDb } from "../../src/deploy/runtimes/cloudflare/app-db";
+import * as schema from "../../src/server/db/d1";
+import community, { createCommunityApp } from "../../src/deploy/targets/cloudflare-community/worker";
+import { createVaultStore } from "../../src/server/modules/vault/storage";
 import {
 	DEFAULT_VAULT_WRAPPER,
+	issueSyncToken,
 	jsonRequest,
 	signUpAccount,
 	signUpAndCreateVault,
@@ -42,6 +47,21 @@ describe("vault integration", () => {
 		expect(
 			listed.json?.vaults.find((vault) => vault.id === primary.vaultId)?.activeKeyVersion,
 		).toBe(1);
+	});
+
+	it("scopes vault listings to the requested organization and account", async () => {
+		const first = await signUpAndCreateVault();
+		const other = await signUpAndCreateVault();
+		const list = async (organizationId: string) => {
+			const query = new URLSearchParams({ organizationId, includeDeleting: "true" });
+			const result = await jsonRequest<{ vaults: { id: string }[] }>(`/v1/vaults?${query.toString()}`, {
+				headers: { cookie: first.sessionCookie },
+			});
+			expect(result.response.status).toBe(200);
+			return result.json?.vaults.map((vault) => vault.id);
+		};
+		expect(await list(first.organizationId)).toEqual([first.vaultId]);
+		expect(await list(other.organizationId)).toEqual([]);
 	});
 
 	it("returns the visible wrappers in the bootstrap response", async () => {
@@ -129,7 +149,7 @@ describe("vault integration", () => {
 			},
 			body: JSON.stringify({
 				vaultId: secondary.vaultId,
-				localVaultId: "foreign-local-vault",
+				localVaultId: testId("foreign-local-vault"),
 			}),
 		});
 
@@ -139,19 +159,31 @@ describe("vault integration", () => {
 	it("deletes a vault and immediately denies future access", async () => {
 		const primary = await signUpAndCreateVault();
 
+		const key = blobObjectKey(primary.vaultId, testId("old-blob"));
+		await env.SYNC_BLOBS.put(key, "encrypted payload");
+		const previousToken = await issueSyncToken(primary.sessionCookie, primary.vaultId, testId("existing-device"));
+
 		const deleted = await jsonRequest(`/v1/vaults/${encodeURIComponent(primary.vaultId)}`, {
 			method: "DELETE",
 			headers: {
 				cookie: primary.sessionCookie,
 			},
 		});
-		expect(deleted.response.status).toBe(202);
+		expect(deleted.response.status).toBe(200);
 		expect(deleted.json).toEqual({
 			vault: {
 				id: primary.vaultId,
-				deletionStatus: "queued",
+				deletionStatus: "deleted",
 			},
 		});
+
+		expect(await env.SYNC_BLOBS.head(key)).toBeNull();
+		expect(await env.DB.prepare("SELECT id FROM vault WHERE id = ?").bind(primary.vaultId).first()).toBeNull();
+		expect(await env.DB.prepare("SELECT vault_id FROM vault_purge_job WHERE vault_id = ?").bind(primary.vaultId).first()).toBeNull();
+		const staleDownload = await jsonRequest(`/v1/vaults/${primary.vaultId}/blobs/${testId("old-blob")}`, {
+			headers: { authorization: `Bearer ${previousToken.token}` },
+		});
+		expect(staleDownload.response.status).toBe(403);
 
 		const listed = await jsonRequest<{
 			vaults: Array<{ id: string; name: string }>;
@@ -181,19 +213,40 @@ describe("vault integration", () => {
 			},
 			body: JSON.stringify({
 				vaultId: primary.vaultId,
-				localVaultId: "deleted-local-vault",
+				localVaultId: testId("deleted-local-vault"),
 			}),
 		});
 		expect(issued.response.status).toBe(403);
+	});
+
+	it("recovers a failed delete request on a later maintenance run", async () => {
+		const owner = await signUpAndCreateVault();
+		const testEnv = { ...env, AUTH_ALLOWED_EMAILS: owner.email };
+		const unavailable = {
+			...testEnv,
+			SYNC_COORDINATOR: {
+				getByName: () => ({ fetch: async () => new Response(null, { status: 503 }) }),
+			} as unknown as typeof env.SYNC_COORDINATOR,
+		};
+		const deleted = await jsonRequestWithEnv(`/v1/vaults/${owner.vaultId}`, unavailable, {
+			method: "DELETE", headers: { cookie: owner.sessionCookie },
+		});
+		expect(deleted.response.status).toBe(202);
+		expect(deleted.json).toEqual({ vault: { id: owner.vaultId, deletionStatus: "failed" } });
+		const job = env.DB.prepare("SELECT attempt, status FROM vault_purge_job WHERE vault_id = ?").bind(owner.vaultId);
+		expect(await job.first()).toEqual({ attempt: 1, status: "failed" });
+
+		await env.DB.prepare("UPDATE vault_purge_job SET available_at = 0 WHERE vault_id = ?").bind(owner.vaultId).run();
+		await community.scheduled(createScheduledController({ cron: SHARING_REFRESH_CRON }), testEnv);
+		expect(await job.first()).toBeNull();
+		expect(await env.DB.prepare("SELECT id FROM vault WHERE id = ?").bind(owner.vaultId).first()).toBeNull();
 	});
 
 	it("deletes a vault in self-hosted mode without queue bindings", async () => {
 		const primary = await signUpAndCreateVault("Self Hosted Delete");
 		const selfHostedEnv = {
 			...env,
-			SELF_HOSTED: true,
 			AUTH_ALLOWED_EMAILS: primary.email,
-			VAULT_PURGE_QUEUE: undefined,
 			POLICY_REFRESH_QUEUE: undefined,
 		} as unknown as Env;
 
@@ -207,11 +260,11 @@ describe("vault integration", () => {
 				},
 			},
 		);
-		expect(deleted.response.status).toBe(202);
+		expect(deleted.response.status).toBe(200);
 		expect(deleted.json).toEqual({
 			vault: {
 				id: primary.vaultId,
-				deletionStatus: "queued",
+				deletionStatus: "deleted",
 			},
 		});
 
@@ -259,7 +312,7 @@ describe("vault integration", () => {
 				cookie: primary.sessionCookie,
 			},
 		});
-		expect(deleted.response.status).toBe(202);
+		expect(deleted.response.status).toBe(200);
 
 		const created = await jsonRequest<{ vault: { id: string; name: string } }>("/v1/vaults", {
 			method: "POST",
@@ -280,7 +333,7 @@ describe("vault integration", () => {
 		const primary = await signUpAndCreateVault("Shared Name");
 		const duplicate = await jsonRequestWithEnv<{ vault: { id: string; name: string } }>(
 			"/v1/vaults",
-			{ ...env, SELF_HOSTED: true, AUTH_ALLOWED_EMAILS: primary.email },
+			{ ...env, AUTH_ALLOWED_EMAILS: primary.email },
 			{
 				method: "POST",
 				headers: {
@@ -301,21 +354,22 @@ describe("vault integration", () => {
 	it("rolls back vault creation when the initial wrapper cannot be stored", async () => {
 		const account = await signUpAccount();
 		const db = createDb(env.DB);
-		const repository = new DrizzleVaultStore(db);
+		const repository = createVaultStore(db);
 		const organizationId = await repository.readDefaultOrganizationIdForUser(account.userId);
 		if (!organizationId) {
 			throw new Error("test account is missing an organization");
 		}
 		const vaultName = `Atomic Vault ${crypto.randomUUID()}`;
 
-		await expect(
-			repository.createVaultForUser(
-				"missing-user",
-				organizationId,
-				vaultName,
-				DEFAULT_VAULT_WRAPPER,
-			),
-		).rejects.toThrow();
+		await env.DB.prepare(`CREATE TRIGGER fail_initial_wrapper BEFORE INSERT ON vault_key_wrapper
+			BEGIN SELECT RAISE(ABORT, 'initial wrapper write failed'); END`).run();
+		try {
+			await expect(
+				repository.createVaultForUser(account.userId, organizationId, vaultName, DEFAULT_VAULT_WRAPPER),
+			).rejects.toThrow("initial wrapper write failed");
+		} finally {
+			await env.DB.prepare("DROP TRIGGER fail_initial_wrapper").run();
+		}
 
 		const rows = await db
 			.select({ id: schema.vault.id })
@@ -358,7 +412,7 @@ describe("vault integration", () => {
 			},
 			body: JSON.stringify({
 				vaultId: primary.vaultId,
-				localVaultId: "member-local-vault",
+				localVaultId: testId("member-local-vault"),
 			}),
 		});
 		expect(denied.response.status).toBe(403);
@@ -410,11 +464,22 @@ describe("vault integration", () => {
 		expect(duplicate.text).toContain("vault_limit_exceeded");
 	});
 
+	it("omits billing URLs for self-hosted organization lists and details", async () => {
+		const primary = await signUpAndCreateVault();
+		const config = { ...env, AUTH_ALLOWED_EMAILS: primary.email };
+		const init = { headers: { cookie: primary.sessionCookie } };
+		const list = await jsonRequestWithEnv("/v1/organizations", config, init);
+		const detail = await jsonRequestWithEnv(`/v1/organizations/${primary.organizationId}`, config, init);
+		const expected = { id: primary.organizationId, plan: { id: "self_hosted" }, billingUrl: null };
+		expect(list.json).toMatchObject({ organizations: [expected] });
+		expect(detail.json).toMatchObject(expected);
+	});
+
 	it("allows a second vault when the API runs in self-hosted mode", async () => {
 		const primary = await signUpAndCreateVault("Self Hosted Personal");
 		const duplicate = await jsonRequestWithEnv<{ vault: { id: string; name: string } }>(
 			"/v1/vaults",
-			{ ...env, SELF_HOSTED: true, AUTH_ALLOWED_EMAILS: primary.email },
+			{ ...env, AUTH_ALLOWED_EMAILS: primary.email },
 			{
 				method: "POST",
 				headers: {
@@ -451,7 +516,7 @@ async function jsonRequestWithEnv<T = unknown>(
 		...init,
 		headers,
 	});
-	const response = await createRuntimeApp(testEnv, request).fetch(request);
+	const response = await createCommunityApp(testEnv, request).fetch(request);
 	const text = await response.text();
 
 	return {

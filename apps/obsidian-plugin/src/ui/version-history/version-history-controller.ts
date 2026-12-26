@@ -1,3 +1,5 @@
+import { shouldSyncPath, type SyncFileRules } from "@synch/sync-runtime/rules";
+import { t } from "../../i18n";
 import { TFile, type Plugin, type WorkspaceLeaf } from "obsidian";
 
 import type {
@@ -8,26 +10,24 @@ import type {
   SynchDeletedFilesRestoreResult,
   SynchEntryVersion,
   SynchEntryVersionCursor,
-  SynchEntryVersionsPage,
   SynchVersionPreview,
 } from "../contracts";
 import {
   SYNCH_VERSION_HISTORY_VIEW_TYPE,
   SynchVersionHistoryView,
   type VersionHistoryViewController,
+  type HistoryRequestSource,
   type VersionHistoryViewState,
 } from "./version-history-view";
-import { shouldSyncPath, type SyncFileRules } from "@synch/sync-client/core";
-import type { EntryVersion } from "@synch/sync-client/remote";
-import type { SyncDeletedEntry } from "@synch/sync-client/engine";
-import type { VersionHistorySyncPort } from "./sync-port";
+import type { EntryVersion, SyncHistory } from "@synch/sync-runtime";
 
 export interface SynchVersionHistoryControllerDeps {
   plugin: Plugin;
-  syncController: VersionHistorySyncPort;
+  syncController: SyncHistory;
   getSyncFileRules: () => SyncFileRules;
   hasAuthenticatedSession: () => boolean;
   hasConnectedRemoteVault: () => boolean;
+  isSyncEnabled: () => boolean;
   refreshUi: () => void;
 }
 
@@ -35,8 +35,24 @@ export class SynchVersionHistoryController
   implements VersionHistoryViewController
 {
   private readonly activeFileVersionsById = new Map<string, EntryVersion>();
+  private storeAvailability: "checking" | "unavailable" | "ready" = "checking";
+  private refreshOnStoreChange = false;
 
   constructor(private readonly deps: SynchVersionHistoryControllerDeps) {}
+
+  updateStoreAvailability(status: "unavailable" | "ready"): void {
+    // Startup can finish after a history pane has already loaded from the store.
+    if (status === "unavailable" && this.storeAvailability !== "checking") return;
+    this.storeAvailability = status;
+    this.refreshWaitingViews();
+  }
+
+  refreshWaitingViews(): void {
+    if (this.refreshOnStoreChange) {
+      this.refreshOnStoreChange = false;
+      this.refreshViews();
+    }
+  }
 
   async ensurePane(): Promise<void> {
     await this.getOrCreatePaneLeaf({ active: false, reveal: false });
@@ -45,6 +61,10 @@ export class SynchVersionHistoryController
   async openPane(): Promise<void> {
     const leaf = await this.getOrCreatePaneLeaf({ active: true, reveal: true });
     await this.deps.plugin.app.workspace.revealLeaf(leaf);
+    const view = leaf.view;
+    if (view instanceof SynchVersionHistoryView) {
+      await view.refreshIfNeeded(this.getActiveFilePath());
+    }
   }
 
   private async getOrCreatePaneLeaf(options: {
@@ -76,14 +96,29 @@ export class SynchVersionHistoryController
   async listActiveFileVersions(
     before: SynchEntryVersionCursor | null,
     limit: number,
+    source: HistoryRequestSource = "automatic",
   ): Promise<VersionHistoryViewState> {
-    if (!this.deps.hasAuthenticatedSession() || !this.deps.hasConnectedRemoteVault()) {
+    if (this.storeAvailability === "checking") {
+      this.refreshOnStoreChange = true;
+      return { status: "waiting_for_store" };
+    }
+    if (
+      this.storeAvailability === "unavailable" ||
+      !this.deps.hasAuthenticatedSession() ||
+      !this.deps.hasConnectedRemoteVault()
+    ) {
+      this.refreshOnStoreChange = true;
       return {
         status: "not_connected",
         message: "Connect and sign in before viewing version history.",
       };
     }
 
+    if (source === "automatic" && !this.deps.isSyncEnabled()) {
+      this.refreshOnStoreChange = true;
+      return { status: "paused", message: t("sync.paused") };
+    }
+    this.refreshOnStoreChange = false;
     const file = this.deps.plugin.app.workspace.getActiveFile();
     if (!(file instanceof TFile)) {
       return {
@@ -128,19 +163,28 @@ export class SynchVersionHistoryController
 
     return {
       status: "ready",
-      ...toSynchEntryVersionsPage(page),
+      path: page.path,
+      dirty: page.dirty,
+      versions: page.versions.map(toSynchEntryVersion),
+      hasMore: page.hasMore,
+      nextBefore: page.nextBefore,
     };
   }
 
-  async restoreActiveFileVersion(versionId: string): Promise<void> {
+  private requireActiveVersion(versionId: string, action: "restoring" | "previewing") {
     const file = this.deps.plugin.app.workspace.getActiveFile();
     if (!(file instanceof TFile)) {
-      throw new Error("Open a synced file before restoring version history.");
+      throw new Error(`Open a synced file before ${action} version history.`);
     }
     const version = this.activeFileVersionsById.get(versionId);
     if (!version) {
-      throw new Error("Refresh version history before restoring this version.");
+      throw new Error(`Refresh version history before ${action} this version.`);
     }
+    return { file, version };
+  }
+
+  async restoreActiveFileVersion(versionId: string): Promise<void> {
+    const { file, version } = this.requireActiveVersion(versionId, "restoring");
     await this.deps.syncController.restoreEntryVersionForPath(file.path, version);
     this.deps.refreshUi();
   }
@@ -163,14 +207,7 @@ export class SynchVersionHistoryController
   }
 
   async previewActiveFileVersion(versionId: string): Promise<SynchVersionPreview> {
-    const file = this.deps.plugin.app.workspace.getActiveFile();
-    if (!(file instanceof TFile)) {
-      throw new Error("Open a synced file before previewing version history.");
-    }
-    const version = this.activeFileVersionsById.get(versionId);
-    if (!version) {
-      throw new Error("Refresh version history before previewing this version.");
-    }
+    const { file, version } = this.requireActiveVersion(versionId, "previewing");
     const preview = await this.deps.syncController.previewEntryVersionForPath(
       file.path,
       version,
@@ -196,13 +233,11 @@ export class SynchVersionHistoryController
     before: SynchDeletedFileCursor | null,
     limit: number,
   ): Promise<SynchDeletedFilesPage> {
-    if (!this.deps.hasAuthenticatedSession() || !this.deps.hasConnectedRemoteVault()) {
-      throw new Error("Connect and sign in before viewing deleted files.");
-    }
+    this.requireConnectionForDeletedFiles("viewing");
 
     const page = await this.deps.syncController.listDeletedEntries(before, limit);
     return {
-      files: page.entries.map(toSynchDeletedFile),
+      files: page.entries,
       hasMore: page.hasMore,
       nextBefore: page.nextBefore,
     };
@@ -211,15 +246,10 @@ export class SynchVersionHistoryController
   async restoreDeletedFiles(
     files: SynchDeletedFile[],
   ): Promise<SynchDeletedFilesRestoreResult> {
-    if (!this.deps.hasAuthenticatedSession() || !this.deps.hasConnectedRemoteVault()) {
-      throw new Error("Connect and sign in before restoring deleted files.");
-    }
+    this.requireConnectionForDeletedFiles("restoring");
 
     const result = await this.deps.syncController.restoreDeletedEntries(
-      files.map((file) => ({
-        entryId: file.entryId,
-        revision: file.revision,
-      })),
+      files.map(deletedEntryTarget),
     );
     this.deps.refreshUi();
     return result;
@@ -228,15 +258,10 @@ export class SynchVersionHistoryController
   async purgeDeletedFiles(
     files: SynchDeletedFile[],
   ): Promise<SynchDeletedFilesPurgeResult> {
-    if (!this.deps.hasAuthenticatedSession() || !this.deps.hasConnectedRemoteVault()) {
-      throw new Error("Connect and sign in before purging deleted files.");
-    }
+    this.requireConnectionForDeletedFiles("purging");
 
     const result = await this.deps.syncController.purgeDeletedEntries(
-      files.map((file) => ({
-        entryId: file.entryId,
-        revision: file.revision,
-      })),
+      files.map(deletedEntryTarget),
     );
     this.deps.refreshUi();
     return result;
@@ -246,11 +271,15 @@ export class SynchVersionHistoryController
     entryId: string,
     fallbackPath: string,
   ): Promise<SynchVersionPreview> {
-    if (!this.deps.hasAuthenticatedSession() || !this.deps.hasConnectedRemoteVault()) {
-      throw new Error("Connect and sign in before previewing deleted files.");
-    }
+    this.requireConnectionForDeletedFiles("previewing");
 
     return await this.deps.syncController.previewDeletedEntry(entryId, fallbackPath);
+  }
+
+  private requireConnectionForDeletedFiles(action: "viewing" | "restoring" | "purging" | "previewing"): void {
+    if (!this.deps.hasAuthenticatedSession() || !this.deps.hasConnectedRemoteVault()) {
+      throw new Error(`Connect and sign in before ${action} deleted files.`);
+    }
   }
 
   refreshViews(): void {
@@ -258,45 +287,52 @@ export class SynchVersionHistoryController
       SYNCH_VERSION_HISTORY_VIEW_TYPE,
     )) {
       const view = leaf.view;
+      if (!(view instanceof SynchVersionHistoryView)) {
+        continue;
+      }
+      if (!view.containerEl.isShown()) {
+        view.markRefreshPending();
+        continue;
+      }
+      void view.refresh();
+    }
+  }
+
+  refreshVisibleViewsIfNeeded(): void {
+    const activeFilePath = this.getActiveFilePath();
+    for (const leaf of this.deps.plugin.app.workspace.getLeavesOfType(
+      SYNCH_VERSION_HISTORY_VIEW_TYPE,
+    )) {
+      const view = leaf.view;
       if (view instanceof SynchVersionHistoryView) {
-        void view.refresh();
+        void view.refreshIfNeeded(activeFilePath);
       }
     }
   }
-}
 
-function toSynchEntryVersionsPage(page: {
-  path: string;
-  dirty: boolean;
-  versions: EntryVersion[];
-  hasMore: boolean;
-  nextBefore: SynchEntryVersionCursor | null;
-}): SynchEntryVersionsPage {
-  return {
-    path: page.path,
-    dirty: page.dirty,
-    versions: page.versions.map(toSynchEntryVersion),
-    hasMore: page.hasMore,
-    nextBefore: page.nextBefore,
-  };
+  private getActiveFilePath(): string | null {
+    const file = this.deps.plugin.app.workspace.getActiveFile();
+    return file instanceof TFile ? file.path : null;
+  }
 }
 
 function toSynchEntryVersion(version: EntryVersion): SynchEntryVersion {
+  const encryptedSizeBytes =
+    version.op === "upsert" &&
+    version.contentRef?.rootKind !== "manifest" &&
+    typeof version.rootCipherBytes === "number"
+      ? version.rootCipherBytes
+      : undefined;
+
   return {
     versionId: version.versionId,
-    sourceRevision: version.sourceRevision,
     op: version.op,
-    hasBlob: version.blobId !== null,
     reason: version.reason,
     capturedAt: version.capturedAt,
+    ...(encryptedSizeBytes !== undefined ? { encryptedSizeBytes } : {}),
   };
 }
 
-function toSynchDeletedFile(file: SyncDeletedEntry): SynchDeletedFile {
-  return {
-    entryId: file.entryId,
-    path: file.path,
-    revision: file.revision,
-    deletedAt: file.deletedAt,
-  };
+function deletedEntryTarget({ entryId, revision }: SynchDeletedFile) {
+  return { entryId, revision };
 }

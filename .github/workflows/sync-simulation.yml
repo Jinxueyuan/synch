@@ -1,0 +1,120 @@
+name: V3 sync simulation
+
+on:
+  workflow_call:
+    secrets:
+      TURBO_REMOTE_CACHE_SIGNATURE_KEY:
+        required: false
+  schedule:
+    # 00:17/01:17 New York and 05:17/06:17 London.
+    - cron: "17 5 * * *"
+  workflow_dispatch:
+    inputs:
+      first_seed:
+        description: First seed (1–4294967295)
+        type: string
+        required: true
+        default: "1"
+      seed_count:
+        description: Number of seeds (1–10000)
+        type: string
+        required: true
+        default: "1"
+      race_edits:
+        description: Edit files during active transfers
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  SYNCH_TURBO_TEAM: ${{ vars.TURBO_TEAM }}
+
+jobs:
+  simulate:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(github.event_name == 'schedule' && '[0,1,2,3]' || '[0]') }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Check seed selection and replay boundaries
+        run: bash .github/scripts/test-sync-simulation.sh
+      - uses: ./.github/actions/setup-js
+        with:
+          cache-scope: root-api
+      - run: pnpm install --frozen-lockfile --filter . --filter @synch/api...
+        id: dependencies
+      # Finish rustup installation before rust-cache probes the toolchain concurrently.
+      - run: rustc -vV
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        with:
+          cache-bin: false
+      - uses: taiki-e/install-action@v2
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        with:
+          tool: nextest@0.9.152
+      - uses: ./.github/actions/run-turbo
+        id: archive
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        with:
+          build: build:simulation
+          signing-key: ${{ secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY }}
+      # The reporting step below runs the shared cases once, even on failure.
+      - name: Test the simulation host, regressions and replay tools
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        run: >-
+          cargo nextest run --archive-file target/ci-simulation.tar.zst -E 'not test(=tests::shared_sync_scenarios)'
+      # A failing nextest case must not suppress the per-scenario report.
+      - name: Run shared Rust integration cases
+        id: shared
+        if: "!cancelled() && matrix.shard == 0 && steps.dependencies.outcome == 'success'"
+        env:
+          SYNCH_CASE_REPORT: ${{ runner.temp }}/shared.jsonl
+          ARCHIVE: ${{ steps.archive.outcome }}
+        run: |
+          if [[ "$ARCHIVE" == success ]]; then
+            cargo nextest run --archive-file target/ci-simulation.tar.zst -E 'test(=tests::shared_sync_scenarios)'
+          else
+            pnpm test:contracts:rust
+          fi
+      - name: Require all shared scenarios on Rust
+        if: "!cancelled() && (steps.shared.outcome == 'success' || steps.shared.outcome == 'failure')"
+        env:
+          SYNCH_CASE_REPORT: ${{ runner.temp }}/shared.jsonl
+        run: pnpm ci:sync-coverage runtime
+      - name: Run V3 sync simulations
+        id: simulation
+        # A failure in a fixed case must not discard a shard of generated cases.
+        if: >-
+          !cancelled() && steps.dependencies.outcome == 'success' &&
+          (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+        shell: bash
+        timeout-minutes: 80
+        env:
+          SHARD: ${{ matrix.shard }}
+          SHARDS: ${{ strategy.job-total }}
+          FIRST_SEED: ${{ inputs.first_seed }}
+          SEED_COUNT: ${{ inputs.seed_count }}
+          RACE_EDITS: ${{ inputs.race_edits }}
+          SYNCH_SIMULATION_OUTPUT: ${{ runner.temp }}/sync-simulation
+        run: |
+          set -o pipefail
+          mkdir -p "$SYNCH_SIMULATION_OUTPUT"
+          bash .github/scripts/run-sync-simulation.sh 2>&1 | tee "$SYNCH_SIMULATION_OUTPUT/run.log"
+      - name: Save failing range and replay traces
+        if: failure() && steps.simulation.outcome == 'failure'
+        uses: actions/upload-artifact@v6
+        with:
+          name: sync-simulation-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.shard }}
+          path: ${{ runner.temp }}/sync-simulation
+          retention-days: 14
+          if-no-files-found: error

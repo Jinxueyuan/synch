@@ -1,7 +1,7 @@
-import { beforeEach, describe, expect, it } from "vitest";
-import { resetObsidianMocks } from "obsidian";
+import { beforeEach, describe, expect, it } from "bun:test";
+import { resetObsidianMocks } from "../test-stubs/obsidian";
 
-import type { UserVisibleSyncState } from "@synch/sync-client/engine";
+import type { UserVisibleSyncState } from "@synch/sync-runtime";
 import { t } from "./index";
 import { formatSyncStatusLabel } from "./sync-status";
 
@@ -49,6 +49,10 @@ describe("formatSyncStatusLabel", () => {
 
   it("does not include a stale percent for a paused sync", () => {
     expect(formatSyncStatusLabel("paused", 37)).toBe(t("sync.state.paused"));
+  });
+
+  it("shows the server repair label without a stale percent for a server-paused sync", () => {
+    expect(formatSyncStatusLabel("server_paused", 37)).toBe(t("sync.state.server_paused"));
   });
 
   it("uses the plugin update status for an update-required sync", () => {

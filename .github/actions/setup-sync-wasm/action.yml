@@ -1,0 +1,36 @@
+name: Set up sync Wasm
+description: Install wasm-bindgen and optionally run a Turbo build from the workspace root.
+inputs:
+  signing-key:
+    description: Optional Remote Cache signing key
+    default: ""
+  build:
+    description: Root pnpm script running Turbo. Leave empty for tools only.
+    default: ""
+  fresh:
+    description: Disable all artifact caches for release verification.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: taiki-e/install-action@cb21635faa06ceaf680d847699fdb2eecaf38b39 # v2
+      if: inputs.build != 'build:cli:debug'
+      with:
+        tool: wasm-bindgen@0.2.130
+
+    # Turbo resolves Cargo metadata before we know if a compiler cache is needed.
+    # Only registry downloads can be shared with a fresh build.
+    - uses: actions/cache@v6
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+        key: sync-registry-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+        restore-keys: sync-registry-${{ runner.os }}-${{ runner.arch }}-
+
+    - uses: ./.github/actions/run-turbo
+      if: inputs.build != ''
+      with:
+        build: ${{ inputs.build }}
+        fresh: ${{ inputs.fresh }}
+        signing-key: ${{ inputs.signing-key }}

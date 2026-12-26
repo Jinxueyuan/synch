@@ -1,48 +1,14 @@
-## Project Overview
+# Synch
 
-Synch is an end-to-end encrypted Obsidian Sync alternative. The repository is a pnpm workspace with:
+- Preserve end-to-end encryption, vault safety, and Obsidian plugin compatibility.
+- Use `pnpm` exclusively for JavaScript and TypeScript.
+- Always use `pnpm typecheck` for local type checks.
+- Run the full Rust suite with `pnpm test:rust`. For targeted tests, use `cargo nextest run --locked -p <package> [filter]`.
+- After each implementation, refactor the affected code for clarity and thoroughly test the changes, including edge cases and regressions.
+- Skip [sync benchmarks](benchmarks/sync/README.md) for routine refactoring, including cleanup during feature work. For general development, run them once at task end only if you can identify a concrete change to sync workload or scheduling likely to affect performance, such as extra requests, file reads, or reduced concurrency. Skip when uncertain.
+- Follow Conventional Commits for commit messages (e.g., `feat(api): add sync endpoint`).
 
-- `apps/api`: Cloudflare Workers API, Hono, Drizzle, Better Auth.
-- `apps/obsidian-plugin`: Obsidian plugin client.
-- `apps/www`: Astro website.
-- `packages/*`: shared workspace packages.
+## Obsidian release notes
 
-Prioritize preserving end-to-end encryption guarantees, vault safety, and compatibility with Obsidian plugin behavior.
-
-## Engineering Approach
-
-Favor long-term maintainability over quick patches. Do not paper over symptoms with narrow, brittle fixes when the surrounding design needs adjustment.
-
-- Understand the relevant module boundaries, data flow, and existing abstractions before changing code.
-- Prefer cohesive fixes that address the underlying cause while preserving the current architecture and user-facing behavior.
-- Keep changes scoped, but make the scope large enough to avoid duplicating logic, bypassing invariants, or adding special cases that future work will have to unwind.
-- When a short-term workaround is unavoidable, document the reason, the tradeoff, and the follow-up needed to remove it.
-
-- When a code change is likely to meaningfully affect sync speed, follow [the benchmark README](benchmarks/sync/README.md) to run a before/after benchmark comparison.
-
-## Package Manager
-
-Use `pnpm`. Do not use `npm` or `yarn`.
-
-## Common Commands
-
-From the repository root:
-
-```sh
-pnpm typecheck
-
-pnpm -C apps/api test:unit
-pnpm -C apps/api test:integration:cloudflare
-pnpm -C apps/api test:e2e:node
-pnpm -C apps/api typecheck
-
-pnpm -C apps/obsidian-plugin test --run
-pnpm -C apps/obsidian-plugin typecheck
-pnpm -C apps/obsidian-plugin lint
-pnpm -C apps/obsidian-plugin build
-
-pnpm -C packages/sync-client test --run
-pnpm -C packages/vault-crypto test --run
-
-pnpm -C apps/www build
-```
+- Update `apps/obsidian-plugin/release-notes/next.md` for user-visible plugin changes, including those in Rust/Wasm and shared TypeScript packages. Skip CLI-only changes, internal refactors, and tests.
+- Include the notes in each relevant direct commit to `main`. For PRs, cover the full diff and avoid duplicate entries.

@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "bun:test";
 
 import {
   collectActiveMarkdownPresenceFile,
@@ -20,9 +20,6 @@ describe("open markdown presence paths", () => {
       {
         path: "Reading.md",
         mode: "preview",
-        active: false,
-        focused: false,
-        content: "reading",
       },
     ]);
 
@@ -61,8 +58,6 @@ describe("open markdown presence paths", () => {
       {
         path: "Other.md",
         mode: "source",
-        active: false,
-        focused: false,
       },
       {
         path: "Active.md",
@@ -73,8 +68,6 @@ describe("open markdown presence paths", () => {
       {
         path: "Other.md",
         mode: "preview",
-        active: false,
-        focused: false,
       },
     ]);
 
@@ -89,7 +82,6 @@ describe("open markdown presence paths", () => {
       {
         path: "Split.md",
         mode: "source",
-        active: false,
         focused: true,
         line: 8,
         ch: 2,
@@ -100,31 +92,10 @@ describe("open markdown presence paths", () => {
   });
 
   it("does not return preview or an unfocused source editor", () => {
-    const workspace = createWorkspace([
-      {
-        path: "Preview.md",
-        mode: "preview",
-        active: true,
-        focused: false,
-        line: 0,
-        ch: 1,
-      },
-    ]);
-
-    expect(collectActiveMarkdownPresenceFile(workspace)).toBeNull();
-
-    const unfocusedSource = createWorkspace([
-      {
-        path: "Unfocused.md",
-        mode: "source",
-        active: true,
-        focused: false,
-        line: 0,
-        ch: 1,
-      },
-    ]);
-
-    expect(collectActiveMarkdownPresenceFile(unfocusedSource)).toBeNull();
+    for (const [path, mode] of [["Preview.md", "preview"], ["Unfocused.md", "source"]] as const) {
+      const workspace = createWorkspace([{ path, mode, active: true, focused: false, line: 0, ch: 1 }]);
+      expect(collectActiveMarkdownPresenceFile(workspace)).toBeNull();
+    }
   });
 });
 
@@ -132,8 +103,8 @@ function createWorkspace(
   leaves: Array<{
     path: string;
     mode: "source" | "preview";
-    active: boolean;
-    focused: boolean;
+    active?: boolean;
+    focused?: boolean;
     line?: number;
     ch?: number;
     anchor?: { line: number; ch: number };
@@ -146,7 +117,7 @@ function createWorkspace(
       file: { path: leaf.path },
       editor: {
         cm: {
-          hasFocus: leaf.focused,
+          hasFocus: leaf.focused ?? false,
           state: {
             selection: {
               main: {

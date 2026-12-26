@@ -1,168 +1,230 @@
 # Sync benchmarks
 
-System-level sync measurements against the production API over real HTTP and
-WebSocket. Local Cloudflare is the default; Node measures the self-hosted backend.
-The measured client uses Node, an ordinary filesystem vault and an in-memory sync
-store. Results do not represent deployed Cloudflare latency, Obsidian/Dexie, browser
-workers, mobile performance, or TCP behavior. Bandwidth profiles simulate shared body-byte
-capacity at the client transport boundary; they do not shape the loopback network.
+Run from the repository root with `pnpm`. Follow [AGENTS.md](../../AGENTS.md) for when to run a benchmark. Pick one command that exercises the change.
 
-Requires Node 24, `pnpm install --frozen-lockfile`, and permission to listen on
-loopback ports and start child processes. No deployed service, Cloudflare account,
-Obsidian installation, or local `.env` is needed. Temporary servers use synthetic
-accounts, real password-wrapped keys, and isolated storage.
+| Question | Command |
+| --- | --- |
+| Did a common workload regress? | `pnpm bench:sync -- --backend simulation --suite smoke` |
+| Does a single edit also converge through the API engine? | `pnpm bench:sync -- --backend simulation --remote api --workload single-push --dataset notes-1k` |
+| Does saving one note touch unrelated files? | `pnpm bench:sync -- --workload single-push --dataset notes-10k` |
+| How do two sessions and single-file pipelines compete with interactive saves? | `pnpm bench:sync -- --suite pipeline` |
+| How does the HTTP limit affect mobile downloads? | `pnpm bench:sync -- --workload initial-pull --dataset notes-10k --network mobile --sweep concurrency=2,4,8,16` |
+| How do the six main workloads behave at 10k files? | `pnpm bench:sync -- --suite core` |
+| How much does a small edit to a large attachment download? | `pnpm bench:sync -- --backend wasm --workload attachment-pull --dataset blocks-tail --network unstable` |
+| Does the result hold on a real filesystem and API? | `pnpm bench:sync -- --backend wasm --workload single-push --dataset notes-10k` |
+| How much time does a folder import spend handling create events? | `pnpm bench:sync -- --backend wasm --workload watch-create --dataset notes-1k --network satellite --memory-mib 1024` |
+| Do both integration clients still sync? | `pnpm bench:sync` |
 
-## Run
+**Before running** install workspace dependencies with `pnpm install --frozen-lockfile`. Simulation builds its Rust worker automatically. Integration needs the Wasm bindings. Run `pnpm build:wasm` if they are missing or Rust changed. Native runs also build the release worker automatically.
 
-From the repository root:
+**After running** check the exit code, failed samples, file counts and work counters before comparing times. The CLI prints Markdown and writes individual samples to `benchmark-results/run.json` or `benchmark-results/comparison.json` at the repository root. Use `--output "$PWD/benchmark-results/name.json"` to keep multiple reports.
+
+## Compare two revisions
+
+Choose the relevant workload. For an optimization study, use A/A to estimate noise and A/B to measure the change under identical conditions.
 
 ```sh
-pnpm bench:sync -- --runtime cloudflare --suite quick
-pnpm bench:sync -- --runtime node --suite full
-pnpm bench:sync:compare -- --base origin/main --runtime node --suite bandwidth
-pnpm bench:sync -- --runtime node --scenario pull-notes-no-delay --iterations 1 --warmup 0 --output /tmp/sync-run.json
-pnpm bench:sync:compare -- --base origin/main --runtime cloudflare --suite quick
+pnpm bench:sync:compare -- --workload single-push --base HEAD --candidate HEAD --warmup 1 --iterations 5 --output "$PWD/benchmark-results/aa.json"
+pnpm bench:sync:compare -- --workload single-push --base HEAD --candidate working-tree --warmup 1 --iterations 5 --output "$PWD/benchmark-results/ab.json"
 ```
 
-Comparison defaults to a snapshot of the current working tree, including tracked
-edits and non-ignored untracked files. To compare committed revisions, specify
-`--candidate HEAD` or another git ref. Both revisions run from temporary detached
-worktrees. The same frozen benchmark/testkit files and measurement dependencies are
-staged into each, while production code and dependencies come from each checkout's
-own frozen lockfile. Product lockfiles are not rewritten to install the driver.
-This also supports baselines predating the new benchmark directory, provided their
-public client exports remain compatible. Incompatible drivers fail explicitly.
+The driver prepares detached worktrees, pins the benchmark code and alternates base/candidate execution order. Each sample uses a fresh process. `working-tree` includes tracked changes and untracked source files. Simulation comparisons pin the host and worker and use each revision’s own runtime. With `--remote api`, both checkouts also use the same Bun simulation adapter and each revision’s own API engine and dependencies. Both revisions need compatible API test helpers. Both revisions must expose the V3 runtime APIs that the pinned host uses, including the test-support scheduler hooks. Compare only matching fixtures, policies, backends and environments.
 
-Default output is `benchmark-results/run.json` or `benchmark-results/comparison.json`.
-These paths are ignored by git and survive temporary cleanup. Use a distinct
-`--output` for every result you want to retain. Partial results are saved after each
-sample. Reports retain source/definition/fixture identities, runtime versions,
-configuration fingerprints, raw timings, failed samples and completion metrics.
-Run comparisons sequentially on an otherwise idle machine; do not compare timings
-from concurrent validation runs or different environments.
+- **Paired change** is the median of each pair's `(candidate / base − 1) × 100`. Negative values are faster. Check the faster/tied/slower counts and the A/A median absolute gap. A change inside normal variation is inconclusive.
+- **Real time** measures the worker's timed section. **Virtual time** models elapsed disk and network I/O in simulation. Host CPU and real encryption costs appear in real time. Keep the two clocks separate.
+- **Loop cost** includes building, setup, measurement, verification and cleanup. Rehearsals count toward loop cost and phase sums. Only passing measured samples enter medians. Incomplete pairs and zero baselines have no speedup percentage.
+- **Work** includes file reads and writes, store transactions, body requests, transferred bytes, commits and peak charged memory. `idReadCalls` counts standalone store reads by entry ID, once per call regardless of batch size. It excludes mixed path ownership checks and transactional reads. First note measures local installation or push acknowledgement. Note and foreground-save p95 are calculated within each sample. On mixed datasets also check how many notes finish before the first attachment. Simulation counts HTTP requests at dispatch and bytes for complete ciphertext bodies. A dash means unavailable or inapplicable.
 
-## Suites and workload recipes
+## Inspect a simulation trace
 
-`quick` runs the six mixed/pagination profiles. `bandwidth` runs four shared-capacity profiles.
-`full` includes both suites and three bulk scenarios.
-Each profile uses no warmup and three measured samples by default.
-Increase `--iterations` when differences are small or sample timings vary widely.
-`--iterations` accepts 1–100; `--warmup` accepts 0–10. A single sample is useful for
-correctness verification, not evidence of a performance improvement.
+Add `--trace` to a simulation run or comparison. Each measured sample writes Chrome Trace Event JSON under `<output>.traces/` with a `run`, `base` or `candidate` prefix. Warmups skip recording. Large fixtures can generate large files. Open one locally with [Perfetto](https://perfetto.dev/docs/getting-started/other-formats).
 
-| Scenario | Data and operation |
+```sh
+pnpm bench:sync -- --workload resume --dataset mixed --remote api --trace
+```
+
+Filter by `measurement` to exclude setup and verification. Each lane shows queued and active slices, including cancelled attempts. IDs are local to a single trace. Dispatch arrows link virtual work to the preceding completion in its ready turn. The `critical` flag marks the longest observed dispatch chain. This is a scheduling view. Simultaneous completions can share a tick and the arrows do not imply content ownership. Engine stage waits and virtual I/O service are overlapping totals. Host poll time includes CPU work and any synchronous API and IPC time. Budget counters sample live peers at operation boundaries. Use the engine's admission metrics for exact peaks.
+
+The trace summary counts time with one or more active disk requests
+(`diskBusyMs`), one or more outstanding network requests (`networkBusyMs`)
+and both at once (`ioOverlapMs`). Each interval counts once per resource,
+including work before cancellation. Disk and network idle times subtract
+these spans from the measured virtual duration. Network spans include RTT
+and server waits. Host polling uses a separate clock, so these spans cannot
+establish CPU utilization or renderer responsiveness.
+
+## Inject a fault and replay it
+
+Select one simulation workload and one `--fault`. The worker arms it after setup, on the measured device only. `--fault-at N` targets the Nth matching operation (1–256, default 1). A batch counts as one operation. An unsupported combination fails before measurement. A missing trigger or an ignored fault fails the sample.
+
+| Fault | Supported workloads | Trigger and recovery |
+| --- | --- | --- |
+| `disconnect`, `timeout`, `throttle` | `initial-push`, `single-push`, `initial-pull`, `single-pull`, `offline`, `move` | Fail a list, transfer or commit. Timeout waits 30 virtual seconds before failing. Throttling delays new requests by at least 5 virtual seconds. Deliver the runtime's retry timer. |
+| `disk-full`, `write-failure` | `initial-pull`, `single-pull` | Fail the local publication before changing the vault. Deliver the scheduled retry. |
+| `upload-interrupted` | `initial-push`, `single-push`, `offline` | Stop halfway through a binary PUT. Reopen the saved client and resume the push. |
+| `lost-commit-reply` | `initial-push`, `single-push`, `offline`, `move` with `--remote api` | Drop the session after the engine commits, before local acknowledgement. Reopen and resume. |
+
+Each fault sample, including a rehearsal or an observed failure, saves a versioned JSON recording under `<output>.replays/`. The report names it in `sample.replayFile`. It records the catalog dataset, resolved worker settings, seed, fault, actions and observed steps. Replay regenerates synthetic files and fresh encryption keys. It checks the sequence, trigger time and outcome, excluding host timings. A replay of a recorded failure exits with an error identifying the reproduced failure. A divergent replay reports the first mismatched step.
+
+```sh
+pnpm bench:sync -- --workload single-push --dataset notes-10 --remote api --fault lost-commit-reply --trace --output "$PWD/benchmark-results/recovery.json"
+pnpm bench:sync -- --replay "$PWD/benchmark-results/recovery.json.replays"/run-*.json
+```
+
+For a deliberate failure, disconnect before the first download, then fail the first buffer allocation during the retry. The first command below is expected to fail. Reduction verifies the original recording, removes groups of fixture files and keeps the targeted edit, fault, failure stage and error. It writes the retained dataset indices to a new file. It stops on API worker failures and refuses to overwrite an existing recording.
+
+```sh
+pnpm bench:sync -- --workload single-pull --dataset notes-10 --fault disconnect --env simulation/environments/allocation-failure.json --output "$PWD/benchmark-results/failure.json"
+pnpm bench:sync -- --reduce "$PWD/benchmark-results/failure.json.replays"/run-*.json --output "$PWD/benchmark-results/reduced.json"
+pnpm bench:sync -- --replay "$PWD/benchmark-results/reduced.json"
+```
+
+- `faultAtMs` is the virtual time of the fault. `firstRecoveredFileMs` measures from that moment to the first new file completion during recovery. It is null if all files already completed. `convergenceMs` ends when recovery drains and is reported only after verification passes.
+- `retryCount` counts delivered retry timers and restarts that resume a transfer. `commitAttempts` includes requests that lost their acknowledgement. `acceptedRevisions` is the change in the server cursor during measurement. It must match the expected uploads, or zero for pulls. Verification checks file paths, hashes, edited or moved file IDs, server heads and pending work.
+- `wireUploadBytes` and `wireDownloadBytes` include partial encrypted bodies on cancelled transfers. `duplicateBytes` sums positive differences by direction against an independent fault-free run on the same fixture. This estimates extra transfer cost, including changes in batch framing. It excludes control messages. The control runs after verification in a fresh vault. It adds to verification and wall time only.
+
+## Choose a workload
+
+Use `--workload NAME` with optional `--dataset`, `--network`, `--disk` and `--backend`. Defaults are simulation, `notes-10k`, `broadband` and `fast`. Offline scans use `local`. Integration defaults to `local` and the filesystem.
+
+| Workload | Timed operation | Main check |
+| --- | --- | --- |
+| `reopen` | Reconcile a clean vault with cached size and mtime | No file bodies read, no new edits |
+| `initial-scan` | Reconcile into an empty store | Each file queues exactly once |
+| `single-push`, `single-pull` | Sync one changed note in an existing vault | One completion and one body transfer |
+| `initial-push`, `initial-pull` | Transfer the entire dataset to an empty destination | All files and contents converge |
+| `initial-edit` | A second device edits its first installed note while pulling and publishes the change | Both devices have the expected bytes and original IDs. One new revision, no pending edits. |
+| `watch-create` | Queue each new note through a create event, then sync (Wasm only) | All events queued, all files received and verified |
+| `shared-pull` | Pull into two fresh replicas concurrently with one shared resource budget (simulation) | Verify both replicas and report each completion time |
+| `attachment-pull` | Pull a revision that changes the last 4 KiB of a 32 MiB (`blocks`) or 32.25 MiB (`blocks-tail`) attachment on Wasm | Verify the complete file and cursor. Compare downloaded ciphertext bytes. |
+| `attachment-save` | Create one note as the first attachment PUT starts (simulation, `blocks-note`) | Both files arrive, the note is acknowledged and the first PUT was in flight at the trigger |
+| `priority` | Save 20 notes at fixed points during a background push | All 20 saves acknowledged, save p95 |
+| `offline` | Rescan and push after 100 offline edits | 100 completions |
+| `move` | Process 1,000 renames from a folder move and sync | No body re-upload |
+| `resume` | Interrupt a pull about one third through, reconnect and finish | All installations and final cursor. `resumeToFirstFileMs` measures from the start of the resumed pull to the first new file created, excluding reconnection. |
+
+For `shared-pull`, elapsed time covers both sessions. Admission peaks and
+trace spans cover the shared device. Ordinary file, throughput and traffic
+counters describe the primary client. `peerFilesApplied` counts the second
+client's completions. `primaryPullMs` and `peerPullMs` include any waits for
+the other session to release capacity. For `attachment-save`, save p95 is
+the latency of one save. When an exclusive snapshot delays watcher
+processing until the attachment finishes, measurement includes the next
+push turn. Compare it with the attachment completion time
+and `notesBeforeFirstAttachment` to detect starvation in either direction.
+
+In simulation, `vaultCopyBytes` counts explicit copies of snapshots and
+source buffers into the client and copies into the vault on publication.
+It excludes shared references, internal crypto buffers and transport copies.
+The simulated host takes whole-file snapshots and publishes buffered
+downloads. Use native integration to measure range reads and private staging.
+
+The [shared catalog](../../simulation/scenarios/catalog.json) defines the planned datasets, clients, roles, setup, timed actions and expectations. For `initial-edit`, choose any notes dataset on simulation or Wasm. A live source seeds the vault, so this scenario skips snapshots. `foregroundAt` counts files installed at the edit trigger. The source pulls the published edit once during verification. No further sync runs on the measured client. Native supports planned initial push and pull on the local network.
+
+For initial pushes the initial scan is part of setup. Single pushes include the local event, and offline batches include the rescan. Integration verifies paths and hashes on disk. Push verification uses another client. Resume counts successful filesystem creates because cancellation can interrupt delivery of completion events.
+
+`watch-create` models a folder copy into an open vault while sync is deferred. The files are on disk before timing begins. Events run in order. `watchMs` covers event handling and is included in `totalMs`, which ends after the upload drains. The indexed test store uses the engine's progress deltas and tracks pending deletions and displacements. Both revisions use the same adapter. Older runtimes can read a growing queue on every event, so start at 1k before running larger fixtures.
+
+For Wasm uploads, `firstUploadDispatchMs` and `lastUploadDispatchMs` measure the first and last binary PUT handoffs to the HTTP client from the start of the measured phase, before simulated bandwidth and latency. The p95 and maximum dispatch gaps measure time between consecutive handoffs. Requests can overlap, so a gap can include time spent waiting for a previous response. A single PUT has no gaps. For `initial-push`, the initial scan is timed separately in `scanMs`.
+
+| Planned suite | Coverage |
 | --- | --- |
-| `initial-pull-1GiB` | 2,048 x 128 KiB Markdown notes, 128 x 4 MiB attachments, 32 x 8 MiB exports |
-| `incremental-pull-64MiB` | Same synchronized vault; update 128 notes, 8 attachments, 2 exports |
-| `queued-push-1GiB` | Same bulk dataset, with local reconciliation completed before timing |
-| `pull-notes-no-delay` | Pull 500 distinct 4 KiB Markdown notes |
-| `pull-notes-page-40ms` | Same notes; 40 ms before each metadata request, 5 ms before each blob GET |
-| `pull-notes-page-120ms` | Same notes; 120 ms before each metadata request, 5 ms before each blob GET |
-| `push-mixed-no-delay` | 240 distinct 4 KiB notes and one 8 MiB attachment, attachment queued first |
-| `push-mixed-latency` | Same mixed data; 40 ms before every upload and commit request |
-| `push-mixed-slow-attachment` | Same delays plus 800 ms before the attachment upload |
+| `--backend simulation --suite smoke` | Reopen, single push and initial pull at 1k |
+| `--suite core` | Reopen, both single edits, both initial transfers and priority at 10k |
+| `--suite pipeline` | Simulation of a single save, priority under load, two sessions, a multi-block push and pull, and a save during the first PUT |
+| `--suite extended` | Offline edits, folder move, mixed mobile push, changing-bandwidth pull, 50k pull and restart |
+| `--suite scale` | Single push at 10, 1k, 10k, 50k and 100k files |
 
-Bandwidth profiles use the mixed fixture (240 x 4 KiB notes and one 8 MiB
-attachment) for both push and pull, with a 40 ms pre-request delay per blob:
+The planned suites except `pipeline` also accept `--backend wasm`. Use `--workload` for a single dataset or sweep. `--iterations` accepts 1–100 and defaults to 1 for runs or 3 for comparisons. `--warmup` accepts 0–10 and defaults to 0.
 
-| Scenario | Aggregate encrypted body capacity |
+### Environment profiles
+
+These profiles are synthetic. Use `--env` with `desktop` (the default), `local`, `mobile`, `low-end-mobile`, `satellite`, `unstable`, `slow-disk` or a version 1 JSON file. Paths are absolute or relative to the repository root. [mobile.json](../../simulation/environments/mobile.json) is equivalent to `mobile`. Network and disk accept the preset names below or explicit fields. Use milliseconds for delays, MiB/s for bandwidth and MiB for the admission budget. The first link starts at zero. Later links must have strictly increasing integer `afterMs` values.
+
+```sh
+pnpm bench:sync -- --workload initial-pull --env desktop,low-end-mobile --sweep concurrency=2,4,8
+pnpm explore:sync -- --env simulation/environments/mobile.json --memory-mib 96 -- --record 7 /tmp/synch-7.json
+cargo run --locked --profile simulation -p sync-simulation-explorer -- --replay /tmp/synch-7.json
+```
+
+Simulation applies explicit `--network`, `--disk`, `--memory-mib` and sweep values after resolving each profile. Choose up to 30 distinct cases. Suites run identical local scans once. Reports retain the resolved settings and SHA-256 fingerprint per group for comparisons. The explorer records the worker settings and keeps choosing ready events from its seed. Its event order is for correctness and does not predict benchmark timings.
+
+### Optional resource models
+
+[handoff.json](../../simulation/environments/handoff.json) switches a fast link to mobile after a 170 ms outage. [constrained.json](../../simulation/environments/constrained.json) combines a slow disk, host memory pressure and a server queue. Omitted options keep the original timings.
+
+| Profile field | Behavior |
 | --- | --- |
-| `pull-mixed-bandwidth-2MiB`, `push-mixed-bandwidth-2MiB` | 2 MiB/s throughout |
-| `pull-mixed-bandwidth-drop`, `push-mixed-bandwidth-drop` | 2 MiB/s for the first second, then 512 KiB/s |
+| `seed`, `network.jitterMs` | Each request adds a deterministic delay in [0, jitterMs). `--seed` overrides the unsigned 32-bit seed, which defaults to 0. Measurement restarts the sequence. Encryption uses fresh keys and nonces independently. |
+| `network.links` | An online step may override `rttMs`. An offline step has only `afterMs` and `offline: true`. A later step must reconnect. Existing transfers pause and resume at the new rate. Disk and application timers continue. |
+| `disk.readMiBps`, `disk.writeMiBps` | Override the reference `bandwidthMiBps` per direction. Simultaneous reads and writes share one device. |
+| `disk.iops`, `disk.queueDepth` | Space dispatches by 1000 / IOPS milliseconds. Stat, read and write requests share a FIFO queue and up to 1024 slots. |
+| `memory.capacityMiB`, `memory.pressureMiB`, `memory.failAt` | Model temporary file I/O and ciphertext buffers plus fixed background pressure. Exhaustion or a specified 1-based allocation fails the operation. Only measured buffers are charged. This ledger excludes fixtures and caches and leaves the engine budget `memoryMiB` unchanged. |
+| `server.requestLimit`, `server.processingMs`, `server.storageMs` | Limit simultaneous server requests across devices. Charge processing to all requests and storage to object transfers and commits. Release the slot before downloading the response. `apiIpcMs` measures synchronous Bun request/reply time on the host. |
 
-One shared budget per measured device covers all concurrent blob bodies. Pending
-bodies share capacity equally, with unused shares redistributed when a body
-finishes. Idle time earns no credit. The model charges upload bytes before issuing
-the real PUT and download bytes after receiving the real response, before returning
-it to the client. It ticks every 10 ms and accounts for capacity transitions using
-elapsed measurement time. Seeding and verification remain unshaped.
+### Inputs and limits
 
-This models bandwidth contention as observed by transfer admission, not packet
-loss, TCP congestion windows, socket backpressure, or streaming memory usage.
-Headers, metadata and WebSocket traffic are excluded from the byte budget. Real
-server work does not overlap the simulated body transmission for a given request.
-Use these profiles to compare admission policies under a reproducible capacity
-constraint, alongside the unchanged quick suite for short-sync regressions.
+- **Datasets** `notes-10`, `notes-1k`, `notes-10k`, `notes-50k`, `notes-100k` contain 4 KiB Markdown files. `mixed` contains 240 notes and one 8 MiB attachment. `attachments` contains a single 8 MiB file. `blocks` has one 32 MiB binary with a distinct offset marker every 64 KiB so repeated content cannot collapse the transfer. `blocks-tail` extends that file by 256 KiB to exercise a short final block. `blocks-note` adds one 4 KiB note to the 32 MiB dataset. Single note edits, offline batches and moves require notes. Priority, offline, move and resume need more than 10 files.
+- **Networks** use MiB/s. `local` adds no latency, with a 1 GiB/s simulated link. `broadband` uses 20 ms RTT and 20 up / 100 down. `satellite` uses 600 ms and 20 up / 100 down. `mobile` uses 120 ms and 2 up / 10 down. `unstable` uses 40 ms and 2 → 0.5 → 4 in each direction at 0, 1 and 2.5 seconds.
+- **Simulated disks** use stat/read/write latency in ms and shared bandwidth in MiB/s. `memory` uses 0/0/0 and 4096, `fast` uses 0.05/0.2/0.5 and 500, `slow` uses 0.5/4/8 and 40.
+- **Simulation policy** accepts `--concurrency` 1–32, `--batch-size` 1–256, `--memory-mib` 32–1024 and `--readers` 1–8 (up to 64 for scan and offline). Defaults are 32, 32, 512 and 8. These are ceilings. The memory limit applies to runtime admission, while fixtures and the remote consume additional process memory. The adaptive scheduler can use less. `--batch-size 1` disables direct-block batching. Use `--batch-size 256` to model the current server advertisement. The client still caps each batch at 100 items and enforces its frame byte limit. Sweep one option with `--sweep readers=1,2,4,8` on `--workload initial-scan`.
 
-Delays are independent asynchronous waits before actual requests. They model
-scheduling conditions, not actual RTT or shared bandwidth. Responses, validation,
-conflict policy, storage, and acknowledgements always come from the real server.
-The old fake-server throughput results are not comparable baselines for this suite.
+## What each backend measures
 
-Fixtures are deterministic plaintext recipes generated outside timing, with sizes
-and hashes recorded in a manifest. Every sample creates a fresh server and client
-process with fresh storage. Seeding uses a separate real client; incremental local
-state comes from a preceding real sync. Seed clients close before measurement.
-Fixtures are generated in temporary storage, without persistent encrypted caches.
-Allow several GiB of free disk space for `full`, plus workspace dependency installs
-when comparing revisions. Server quotas are checked rather than bypassed.
+### Layer 1 · Simulation
 
-## Timing and correctness
+The simulator runs the Rust V3 scheduler, reconcile, local events, admission, crypto and transfer code with indexed in-memory state. A discrete-event clock overlaps timers and fairly shares disk, upload and download bandwidth in separate pools. Keys are fresh per sample. Small-note fixtures on the memory remote use sealed revisions and blocks. API fixtures and multi-block fixtures go through the client upload pipeline. A clean incremental replica starts at the same cursor. Virtual time omits OS caching and CPU execution. Optional server profiles add synthetic processing and storage delays. In JSON, `metrics.virtualMs` is the modeled duration and `metrics.totalMs` is the real time inside the worker. `sample.wallMs` includes setup and cleanup. `timings.wallMs` covers the run and `timings.buildMs` covers its builds. Comparisons also record a top-level `wallMs` across both worktrees.
 
-Authentication, connection setup, fixture generation, and push reconciliation are
-outside timing. Automatic sync is deferred until the measured operation starts.
-Timing includes `syncNow()`, draining pending/in-flight work, and checking completion
-and cursor convergence. Preparation and verification durations are separate.
-A false sync result, error, unexpected conflict, incomplete queue, or timeout fails
-the sample. Each worker command has a five-minute deadline; disposal has a shorter
-bounded deadline. Server readiness and migrations are separately bounded.
+#### Choose the simulation remote
 
-After timing, files are verified by path, count, size and SHA-256 hash, together with
-cursor/pending state. Push verification uses an independent receiving client that
-fetches and unwraps the key envelope. Verification never constructs an entire vault
-snapshot in memory. Failure invalidates the sample even if the duration was fast.
+The [shared host](../../simulation/host/src/simulation.rs) gives each run a fresh key and one timeline for all peers. The correctness explorer controls the order of ready operations. Benchmarks use the bandwidth and latency model with either remote.
 
-The isolation policy is `fresh-process/prepared-session`: an optional rehearsal exercises the
-path but does not imply warm JIT state in each fresh measured process. OS disk caches
-are uncontrolled. This suite does not claim cold-disk or steady-state process timing.
+| Option | Use | Storage and transport |
+| --- | --- | --- |
+| `--remote memory` (default) | Fast parameter sweeps and large datasets | Rust remote and client files in memory |
+| `--remote api` | Exercise the same workload through the [actual API engine](../../apps/api/test/simulation/vault.ts) | Bun over process pipes, temporary file-backed SQLite, in-memory encrypted objects and simulated sessions |
 
-## Metrics
+Both options use virtual client disk and network I/O. The API option opens a local SQLite database for each sample. It requires Bun and API workspace dependencies. The server runs without listening on a network port. A clean incremental fixture is scanned before measurement to populate the stat cache. For `initial-scan` the measured work is local. For `reopen` the API runs during setup and verification.
 
-All event timestamps are milliseconds since measurement started:
+The report records `environment.remote` and each plan’s `remote`. Older simulation reports used memory. API scenario IDs include `-api` before any fault suffix. Compare only runs on the same remote. Use file counts, transferred bytes and convergence to cross-check the two paths. API processing and IPC affect real duration. Response sizes can also change virtual duration. Neither clock predicts production server latency.
 
-- `totalMs`: measured sync through drain/completion, including small RSS sampler overhead.
-- `firstCommitAckMs`: first successful commit acknowledgement seen by the client.
-  This differs from the old fake server's pre-ack `firstCommitMs`.
-- `firstNoteAppliedMs`, `fileAppliedP95Ms`, `noteAppliedP95Ms`: unique local completion
-  offsets from real client diagnostics. p95 is nearest-rank within a single run.
-- `uploadCompletedMs`, `notesAppliedBeforeAttachmentUploadCompleted`: attachment HTTP
-  completion and how many notes were applied before it, for mixed scenarios.
-- `uploadRequests`, `uploadedBytes`, `downloadRequests`, `downloadedBytes`,
-  `commitRequests`, `pageRequests`: attempted requests and encrypted body bytes,
-  including retries, excluding headers. Response bytes include failed blob responses.
-- `effectiveMiBPerSec`: logical changed MiB divided by measured duration, not network bandwidth.
-- `initialRssBytes`, `peakSampledRssBytes`, `sampledRssIncreaseBytes`: whole-client
-  process RSS sampled every 20 ms and at the end. Excludes separate server and seed
-  processes; misses brief peaks and includes retained client runtime allocations.
+For standalone `--remote api` runs, add `--memory-sqlite` to use a fresh in-memory database
+without WAL or file locking. The report records `environment.apiSqlite` as `memory`.
+Comparisons and replays use the default file-backed SQLite.
 
-The console/PR table reports run medians, candidate min/max and successful sample counts. Raw samples
-allow inspecting spread; three runs do not justify a run-level p95. Per-file p95 is
-not a run-level percentile. Missing events are null, not zero. Incomplete results
-never get a percentage speedup. Negative duration change means faster.
+### Layer 2 · Integration
 
-## CI and maintenance
+The integration runner uses a real temporary filesystem and local API with `--server self-host` (default) or `--server cloudflare` (local Wrangler). `--backend wasm` runs Node with test Wasm and an in-memory store. Shaping delays apply to list, commit and content operations. `--backend native` uses Rust and SQLite for local-network initial pushes and pulls. Wasm transfer workloads accept `--memory-mib` (32–1024, default 512) as a host cap. Older clients can impose a lower ceiling. The OS page cache is uncontrolled. Neither client measures renderer responsiveness.
 
-Use `@synch bench` on a PR for quick comparisons, or `@synch bench full` for all
-workloads. Manual workflow dispatch selects quick/full and compares the selected
-commit with its first parent. PR comparisons use the merge commit and its first
-parent, fixing the exact base included in that merge. Each runtime compares both
-revisions within one runner; base/candidate sample order alternates.
+Repeated initial pulls and restarts use a private encrypted server snapshot. The driver stops the seed server before copying its database and objects, then restores an isolated copy and opens a new session for **every** sample, including the first. Snapshots are scoped to one command and checkout and removed at exit. Use `--no-snapshot` to measure full seeding each time. Raw reports contain timings and fixture fingerprints, never vault keys.
 
-CI fails on execution, correctness, or invalid-report failures. Performance changes
-are initially informational. Results remain separate for Node and Cloudflare, with
-raw artifacts retained for 30 days. Publishing uses trusted default-branch code
-with bounded artifact validation and a separate permission scope.
+## Existing integration suites
+
+Run these without `--backend`. Select one preset with `--scenario ID`, or narrow a suite with `--client node-wasm`, `--client rust-native` or `--client all` where supported.
+
+| Suite | Purpose |
+| --- | --- |
+| `smoke` (default), `quick`, `full` | Cross-client smoke, broader Node/Wasm transfers, or the full set including 1 GiB |
+| `reconcile`, `reconcile-tuning` | Offline scans, phase timings, 10k hash and metadata widths |
+| `initial-sync`, `initial-latency`, `initial-all` | 10k transfers on both clients, 1k with 40 ms delays and priority edits, or all 18 groups |
+| `scheduling`, `bandwidth`, `memory` | Adaptive transfers, rate changes, or large attachments |
+| `local` | Node/Wasm CPU, disk and combined scan pressure plus native read-ahead |
+
+```sh
+pnpm bench:sync -- --scenario reopen-unchanged-10k
+pnpm bench:sync -- --scenario tune-10k-h16-m8
+pnpm bench:sync -- --scenario pull-initial-notes-50k --client rust-native
+```
+
+The historical `initial-mixed` fixture includes 10k notes and 100 × 10 MiB files. Reconcile phase durations overlap store transaction time. Sums of concurrent hashing operations can exceed elapsed time. RSS is sampled every 20 ms. Loop delay measures excess beyond a 10 ms timer interval.
+
+## Maintain the harness
+
+[Shared simulation](../../simulation/README.md) · [Presets and dimensions](src/planning/plans.ts) · [Integration scenarios](src/planning/profiles.ts) · [Sample lifecycle](src/runners/runner.ts) · [Rust scenarios](simulation/src/workload.rs) · [Report validation](src/reporting/report.ts)
 
 ```sh
 pnpm -C benchmarks/sync test
-pnpm -C benchmarks/sync typecheck
+pnpm -C benchmarks/sync test:simulation
 pnpm -C benchmarks/sync test:lifecycle
-pnpm -C packages/sync-testkit test
-pnpm -C packages/sync-testkit typecheck
-pnpm -C tests/sync-e2e test:e2e
+pnpm -C benchmarks/sync test:native
 ```
-
-Ordinary unit tests do not start benchmark servers. Keep E2E scenario assertions
-under `tests/sync-e2e`; testkit owns only provisioning and real transport. Keep
-workload recipes and measurements here. Two-device propagation, browser/Dexie,
-deployed service measurements and distributed load testing are future tracks.

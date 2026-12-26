@@ -6,27 +6,12 @@ import process from "node:process";
 import { fileURLToPath } from "node:url";
 
 const pluginRoot = path.dirname(fileURLToPath(import.meta.url));
-const releaseDir = path.join(pluginRoot, "dist");
+const releaseDir = process.argv[3] ?? path.join(pluginRoot, "dist");
 loadEnv({ path: path.join(pluginRoot, ".env") });
 
 const production = process.argv[2] === "production";
 const pluginDir = process.env.OBSIDIAN_PLUGIN_DIR?.trim();
-const injectedApiBaseUrl = requireApiBaseUrl();
-
-const emptyNodeBuiltinPlugin = {
-  name: "empty-node-builtins",
-  setup(build) {
-    build.onResolve({ filter: /^node:(fs|crypto)$/ }, (args) => ({
-      path: args.path,
-      namespace: "empty-node-builtin",
-    }));
-
-    build.onLoad({ filter: /.*/, namespace: "empty-node-builtin" }, () => ({
-      contents: "export default {};",
-      loader: "js",
-    }));
-  },
-};
+const injectedApiBaseUrl = process.env.API_BASE_URL?.trim() || "http://localhost:8787";
 
 const shared = {
   entryPoints: ["src/main.ts"],
@@ -35,14 +20,16 @@ const shared = {
   define: {
     __SYNCH_API_BASE_URL__: JSON.stringify(injectedApiBaseUrl),
   },
+  // Obsidian loads plugins as CommonJS. Lower lazy imports to deferred require calls.
+  supported: { "dynamic-import": false },
   format: "cjs",
   platform: "browser",
   target: "es2020",
+  charset: "utf8",
   outfile: path.join(releaseDir, "main.js"),
   logLevel: "info",
   sourcemap: production ? false : "inline",
   minify: production,
-  plugins: [emptyNodeBuiltinPlugin],
 };
 
 async function stageReleaseArtifacts() {
@@ -66,15 +53,6 @@ async function copyArtifacts() {
     fs.copyFile(path.join(releaseDir, "styles.css"), path.join(pluginDir, "styles.css")),
   ]);
   console.log(`[synch] copied plugin bundle to ${pluginDir}`);
-}
-
-function requireApiBaseUrl() {
-  const value = process.env.API_BASE_URL?.trim();
-  if (!value) {
-    throw new Error("API_BASE_URL is required to build the Obsidian plugin.");
-  }
-
-  return value;
 }
 
 if (production) {

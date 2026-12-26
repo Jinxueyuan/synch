@@ -1,86 +1,79 @@
 name: Obsidian Plugin CI
 
 on:
-  pull_request:
-    paths:
-      - "apps/obsidian-plugin/**"
-      - "packages/**"
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "pnpm-workspace.yaml"
-      - "tsconfig.base.json"
-      - "eslint.config.mjs"
-      - ".github/workflows/obsidian-plugin-ci.yml"
-      - ".github/actions/detect-affected/action.yml"
-  push:
-    branches:
-      - main
-    paths:
-      - "apps/obsidian-plugin/**"
-      - "packages/**"
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "pnpm-workspace.yaml"
-      - "tsconfig.base.json"
-      - "eslint.config.mjs"
-      - ".github/workflows/obsidian-plugin-ci.yml"
-      - ".github/actions/detect-affected/action.yml"
+  workflow_call:
+    secrets:
+      TURBO_REMOTE_CACHE_SIGNATURE_KEY:
+        required: false
+    inputs:
+      shared:
+        type: boolean
+        default: false
+      checks:
+        description: Selected package checks, plugin lint and bundle. Manual runs check everything.
+        type: string
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  SYNCH_TURBO_TEAM: ${{ vars.TURBO_TEAM }}
 
 jobs:
-  detect:
+  clients:
     runs-on: ubuntu-latest
-
-    outputs:
-      plugin-affected: ${{ steps.affected.outputs.affected }}
-      since-filter: ${{ steps.affected.outputs.since-filter }}
-
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 10.33.0
-
-      - id: affected
-        uses: ./.github/actions/detect-affected
-        with:
-          package-dir: apps/obsidian-plugin
-          full-run-paths: eslint.config.mjs .github/workflows/obsidian-plugin-ci.yml .github/actions/detect-affected/action.yml
-
-  obsidian-plugin:
-    needs: detect
-    if: needs.detect.outputs.plugin-affected == 'true'
-    runs-on: ubuntu-latest
-
     env:
-      API_BASE_URL: https://synch-api.example.com
-      # Empty when root manifests changed, so every package runs.
-      SINCE_FILTER: ${{ needs.detect.outputs.since-filter }}
+      WASM_BUILD: ${{ !inputs.checks && 'build:wasm' || fromJSON(inputs.checks).wasm }}
 
     steps:
       - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - uses: pnpm/action-setup@v6
-        with:
-          version: 10.33.0
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: pnpm
-
+      - uses: ./.github/actions/setup-js
       - run: pnpm install --frozen-lockfile
 
-      - run: pnpm -C apps/obsidian-plugin lint
+      - name: Lint plugin sources before generating Wasm bindings
+        if: "!inputs.checks || fromJSON(inputs.checks).lint"
+        run: pnpm lint:obsidian
 
-      - name: Typecheck affected packages
-        run: pnpm -r --if-present $SINCE_FILTER --filter '!@synch/api' --filter '!@synch/cli' run typecheck
+      - uses: actions/download-artifact@v8
+        if: inputs.shared && env.WASM_BUILD != ''
+        with:
+          name: sync-bindings-${{ github.sha }}-${{ github.run_attempt }}
+          path: packages
+      - uses: ./.github/actions/setup-sync-wasm
+        if: "!inputs.shared && env.WASM_BUILD != ''"
+        with:
+          build: ${{ env.WASM_BUILD }}
+          signing-key: ${{ secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY }}
 
-      - name: Test affected packages
-        run: pnpm -r --if-present $SINCE_FILTER --filter '!@synch/api' --filter '!@synch/cli' run test -- --run
+      - name: Verify checked-in Wasm declarations and rule defaults
+        if: env.WASM_BUILD != ''
+        shell: bash
+        run: |
+          declarations=$(bash .github/scripts/wasm-outputs.sh "$WASM_BUILD" | grep '\.ts$')
+          mapfile -t files <<< "$declarations"
+          git ls-files --error-unmatch -- "${files[@]}"
+          git diff --exit-code -- "${files[@]}"
 
-      - run: pnpm -C apps/obsidian-plugin build
+          echo "SYNCH_BINDINGS_HASH=$(bash .github/scripts/wasm-outputs.sh "$WASM_BUILD" | xargs sha256sum | sha256sum | cut -d' ' -f1)" >> "$GITHUB_ENV"
+
+      - name: Typecheck and test affected packages
+        if: "!inputs.checks || fromJSON(inputs.checks).all || fromJSON(inputs.checks).packages[0]"
+        uses: ./.github/actions/run-turbo
+        with:
+          signing-key: ${{ secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY }}
+          packages: ${{ inputs.checks && toJSON(fromJSON(inputs.checks).packages) || '[]' }}
+          tasks: >-
+            typecheck test --filter=!@synch/api
+            ${{ (!inputs.checks || fromJSON(inputs.checks).all) && '--filter=@synch/*' || '' }}
+            ${{ inputs.checks && fromJSON(inputs.checks).all && !fromJSON(inputs.checks).separateTypes && '--filter=!@synch/sync-tests' || '' }}
+
+      - name: Build without local environment configuration
+        if: "!inputs.checks || fromJSON(inputs.checks).bundle"
+        uses: ./.github/actions/run-turbo
+        with:
+          signing-key: ${{ secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY }}
+          tasks: "@synch/obsidian-plugin#build:ci"
+      - run: bun --no-env-file scripts/check-sync-bundle.mjs apps/obsidian-plugin/dist/main.js
+        if: "!inputs.checks || fromJSON(inputs.checks).bundle"

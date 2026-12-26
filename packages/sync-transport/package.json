@@ -1,0 +1,19 @@
+{
+  "name": "@synch/sync-transport",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    "./access": "./src/access.ts",
+    "./http": "./src/http.ts",
+    "./platform": "./src/platform/timers.ts"
+  },
+  "scripts": {
+    "test": "bun test --preload ../../scripts/test-setup.mjs --isolate ./src",
+    "typecheck": "bun check --noEmit --skipLibCheck"
+  },
+  "devDependencies": {
+    "@types/node": "^25.6.0",
+    "bun-types": "1.5.0"
+  }
+}

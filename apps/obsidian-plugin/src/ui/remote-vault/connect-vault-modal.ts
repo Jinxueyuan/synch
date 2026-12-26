@@ -1,29 +1,46 @@
-import { App, Modal, Setting, setIcon, type ButtonComponent } from "obsidian";
+import { App, ConfirmationModal, Setting, setIcon, type ButtonComponent } from "obsidian";
 import { t } from "../../i18n";
+import {
+  createFormErrorRegion,
+  labelSettingControl,
+  type FormErrorRegion,
+} from "../accessible-form";
+import { copyToClipboard } from "../clipboard";
 import { submitOnEnter } from "../keyboard";
-import { showButtonLoading } from "../button-loading";
+import { LiveRegionAnnouncer } from "../live-region";
+import { focusScreenEntry, isFocusInside } from "../focus";
 import { ConnectVaultFlow, type ConnectableVault } from "./connect-vault-flow";
+import { addPasswordRevealToggle } from "./password-field";
 
 export function openConnectVaultModal(
   app: App,
   flow: ConnectVaultFlow,
   preferredVaultId: string | null,
+  onCreateVault?: () => void,
 ): Promise<boolean> {
-  return new ConnectVaultModal(app, flow, preferredVaultId).openAndWait();
+  return new ConnectVaultModal(app, flow, preferredVaultId, onCreateVault).openAndWait();
 }
 
-export class ConnectVaultModal extends Modal {
+export class ConnectVaultModal extends ConfirmationModal {
   private resolve: ((connected: boolean) => void) | null = null;
   private connected = false;
+  private createRequested = false;
   private busy = false;
   private closed = false;
   private controls: ButtonComponent[] = [];
-  private errorEl!: HTMLElement;
+  private errorRegion!: FormErrorRegion;
   private bodyEl!: HTMLElement;
   private selectedId: string | null = null;
-  private recovering = false;
+  private announcer: LiveRegionAnnouncer | null = null;
+  private screenTransitionPending = false;
+  private hadFocusBeforeTransition = false;
 
-  constructor(app: App, private readonly flow: ConnectVaultFlow, private readonly preferredId: string | null) {
+  constructor(
+    app: App,
+    private readonly flow: ConnectVaultFlow,
+    private readonly preferredId: string | null,
+    private readonly onCreateVault?: () => void,
+  ) {
     super(app);
   }
 
@@ -36,12 +53,18 @@ export class ConnectVaultModal extends Modal {
 
   onOpen(): void {
     this.modalEl.addClass("synch-connect-modal");
+    this.buttonContainerEl.addClass("synch-connect-actions");
+    this.buttonContainerEl.hidden = true;
+    this.titleEl.setAttribute("tabindex", "-1");
+    this.titleEl.setAttribute("data-synch-focus-entry", "");
     this.contentEl.addClass("synch-connect");
+    this.announcer?.destroy();
+    this.announcer = new LiveRegionAnnouncer(this.modalEl);
     this.bodyEl = this.contentEl.createDiv();
-    this.errorEl = this.contentEl.createEl("p", { cls: "synch-modal-error" });
-    this.errorEl.setAttribute("role", "alert");
-    this.renderList([], true);
-    void this.run(() => this.refresh());
+    this.errorRegion = createFormErrorRegion(this.contentEl, { cls: "synch-modal-error" });
+    this.setTitle(t("vault.choose"));
+    const loading = this.bodyEl.createEl("p", { text: t("loading"), cls: "synch-connect-hint" });
+    void this.run(() => this.refresh()).finally(() => loading.remove());
   }
 
   close(): void {
@@ -50,7 +73,12 @@ export class ConnectVaultModal extends Modal {
 
   onClose(): void {
     this.closed = true;
+    this.announcer?.destroy();
+    this.announcer = null;
     this.contentEl.empty();
+    if (this.createRequested) {
+      this.onCreateVault?.();
+    }
     this.resolve?.(this.connected);
     this.resolve = null;
   }
@@ -61,47 +89,90 @@ export class ConnectVaultModal extends Modal {
     return row;
   }
 
-  private addButton(setting: Setting, label: string, action: () => Promise<void> | void, cta = false): ButtonComponent {
+  private addRowButton(setting: Setting, label: string, action: () => Promise<void> | void): ButtonComponent {
     let control!: ButtonComponent;
     setting.addButton((button) => {
       button.setButtonText(label).setDisabled(this.busy).onClick(() => this.run(action, button));
-      if (cta) button.setCta();
       this.controls.push(button);
       control = button;
     });
     return control;
   }
 
-  private primary(label: string, action: () => Promise<void>): ButtonComponent {
-    return this.addButton(this.row("synch-connect-primary"), label, action, true);
+  private addFooterButton(
+    label: string,
+    action: () => Promise<void> | void,
+    kind: "primary" | "back" = "primary",
+  ): ButtonComponent {
+    let control!: ButtonComponent;
+    this.buttonContainerEl.hidden = false;
+    this.addButton((button) => {
+      button.setButtonText(label);
+      if (kind === "back") {
+        button.setSecondary();
+        const icon = button.buttonEl.createSpan({ prepend: true, cls: "synch-connect-back-icon" });
+        icon.setAttribute("aria-hidden", "true");
+        setIcon(icon, "arrow-left");
+      } else {
+        button.setCta();
+      }
+      button.setDisabled(this.busy).onClick(async () => {
+        await this.run(action, button);
+        return true;
+      });
+      this.controls.push(button);
+      control = button;
+    });
+    return control;
+  }
+
+  private hasModalFocus(): boolean {
+    return isFocusInside(this.modalEl) || isFocusInside(this.contentEl);
+  }
+
+  private finishScreenTransition(): void {
+    if (!this.screenTransitionPending) return;
+    const shouldFocus = this.hadFocusBeforeTransition;
+    this.screenTransitionPending = false;
+    this.hadFocusBeforeTransition = false;
+    if (shouldFocus) {
+      focusScreenEntry(this.modalEl);
+    }
   }
 
   private resetScreen(): void {
+    if (!this.busy) {
+      this.hadFocusBeforeTransition = this.hasModalFocus();
+    }
+    this.screenTransitionPending = true;
     this.controls = [];
     this.bodyEl.empty();
-  }
-
-  private title(title: string, description?: string): void {
-    this.bodyEl.createEl("h2", { text: title });
-    if (description) this.bodyEl.createEl("p", { text: description, cls: "synch-connect-hint" });
+    this.buttonContainerEl.empty();
+    this.buttonContainerEl.hidden = true;
   }
 
   private async run(action: () => Promise<void> | void, button?: ButtonComponent): Promise<void> {
     if (this.busy || this.closed) return;
+    this.hadFocusBeforeTransition = this.hasModalFocus();
+    this.screenTransitionPending = false;
     this.busy = true;
-    this.errorEl.setText("");
-    this.controls.forEach((button) => { button.setDisabled(true); });
-    const stopLoading = button ? showButtonLoading(button) : undefined;
+    if (button) button.buttonEl.ariaBusy = "true";
+    this.errorRegion.setError(null);
+    for (const control of this.controls) control.setDisabled(this.busy);
     try {
       this.flow.assertCurrentAccount();
       await action();
     } catch (error) {
-      this.errorEl.setText(error instanceof Error ? error.message : String(error));
+      this.errorRegion.setError(error instanceof Error ? error.message : String(error));
     } finally {
-      stopLoading?.();
+      if (button) button.buttonEl.ariaBusy = "false";
       this.busy = false;
-      this.controls.forEach((button) => { button.setDisabled(false); });
-      if (this.connected) this.close();
+      for (const control of this.controls) control.setDisabled(this.busy);
+      if (this.connected || this.createRequested) {
+        this.close();
+      } else if (!this.closed) {
+        this.finishScreenTransition();
+      }
     }
   }
 
@@ -120,9 +191,9 @@ export class ConnectVaultModal extends Modal {
     await this.renderAccess(selected);
   }
 
-  private renderList(items: ConnectableVault[], loading = false): void {
+  private renderList(items: ConnectableVault[]): void {
     this.resetScreen();
-    this.title(t("vault.choose"));
+    this.setTitle(t("vault.choose"));
     for (const owned of [true, false]) {
       const group = items.filter((item) => (item.vault.personal) === owned);
       if (!group.length) continue;
@@ -130,9 +201,8 @@ export class ConnectVaultModal extends Modal {
       // A previous connection affects ordering only; the user always chooses.
       group.sort((a, b) => Number(b.vault.id === this.preferredId) - Number(a.vault.id === this.preferredId));
       for (const item of group) {
-        const button = this.addButton(this.row("synch-connect-choice"), item.vault.name, async () => {
+        const button = this.addRowButton(this.row("synch-connect-choice"), item.vault.name, async () => {
           this.selectedId = item.vault.id;
-          this.recovering = false;
           await this.refresh();
         });
         const el = button.buttonEl;
@@ -148,115 +218,148 @@ export class ConnectVaultModal extends Modal {
         arrow.setAttribute("aria-hidden", "true");
       }
     }
-    if (!items.length) this.bodyEl.createEl("p", { text: t(loading ? "loading" : "vault.noVaults"), cls: "synch-connect-hint" });
-    const help = this.bodyEl.createEl("details", { cls: "synch-connect-help" });
-    help.createEl("summary", { text: t("vault.missingShared") });
-    help.createEl("p", { text: t("vault.acceptOnWeb") });
-    this.addButton(this.row("synch-connect-secondary"), t("sharing.refresh"), () => this.refresh());
+    if (!items.length) {
+      this.bodyEl.createEl("p", { text: t("vault.noVaults"), cls: "synch-connect-hint" });
+      if (this.onCreateVault) {
+        this.addFooterButton(t("vault.create"), () => {
+          this.createRequested = true;
+        });
+      }
+    }
+    if (!this.busy) {
+      this.finishScreenTransition();
+    }
   }
 
   private async renderAccess(item: ConnectableVault): Promise<void> {
     this.resetScreen();
-    this.addButton(this.row("synch-connect-back"), t("vault.allVaults"), async () => {
-      this.selectedId = null;
-      this.recovering = false;
-      await this.refresh();
-    });
-    if (item.organizationName) this.bodyEl.createEl("p", { text: item.organizationName, cls: "synch-connect-eyebrow" });
-    this.title(item.vault.name);
-    const blocked = await this.flow.blockingReason(item);
-    this.flow.assertCurrentAccount();
-    if (blocked) {
-      this.bodyEl.createEl("p", { text: blocked, cls: "synch-connect-notice" });
-      return;
-    }
-    const { vault } = item;
-    if (vault.status === "active" && !this.recovering) {
-      this.passwordForm(vault.id, false);
-      if (item.sharingEnabled) this.addButton(this.row("synch-connect-secondary"), t("sharing.recovery"), async () => {
-        this.recovering = true;
-        await this.refresh();
-      });
-      return;
-    }
-    if (vault.status === "active") this.addButton(this.row("synch-connect-secondary"), t("vault.usePassword"), async () => {
-      this.recovering = false;
-      await this.refresh();
-    });
-    if (!item.sharingEnabled) {
-      this.bodyEl.createEl("p", { text: t("sharing.suspended"), cls: "synch-connect-notice" });
-      return;
-    }
-    let request;
     try {
-      request = await this.flow.localRequest(vault.id);
-    } catch (error) {
-      this.renderRestart(vault.id);
-      throw error;
-    }
-    if (request && request.status !== "canceled" && request.expiresAt > Date.now()) {
-      if (request.status === "approved" || request.status === "completed") {
-        this.bodyEl.createEl("p", { text: t("vault.accessApproved"), cls: "synch-connect-hint" });
-        this.passwordForm(vault.id, true);
+      this.addFooterButton(t("vault.allVaults"), async () => {
+        this.selectedId = null;
+        await this.refresh();
+      }, "back");
+      if (item.organizationName) this.bodyEl.createEl("p", { text: item.organizationName, cls: "synch-connect-eyebrow" });
+      this.setTitle(item.vault.name);
+      const blocked = await this.flow.blockingReason(item);
+      this.flow.assertCurrentAccount();
+      if (blocked) {
+        this.bodyEl.createEl("p", { text: blocked, cls: "synch-connect-notice" });
         return;
       }
-      this.bodyEl.createEl("h3", { text: t("sharing.waiting"), cls: "synch-connect-status" });
-      this.bodyEl.createEl("p", { text: t("sharing.yourCode"), cls: "synch-connect-hint" });
-      const code = await this.flow.verificationCode(vault.id);
-      this.bodyEl.createEl("code", { text: code, cls: "synch-connect-code" });
-      this.addButton(this.row("synch-connect-secondary"), t("vault.copyCode"), async () => {
-        await navigator.clipboard.writeText(code);
+      const showMergeWarning = await this.flow.needsMergeWarning(item);
+      this.flow.assertCurrentAccount();
+      const { vault } = item;
+      if (vault.status === "active") {
+        this.passwordForm(vault.id, false, showMergeWarning);
+        return;
+      }
+      if (!item.sharingEnabled) {
+        this.bodyEl.createEl("p", { text: t("sharing.suspended"), cls: "synch-connect-notice" });
+        return;
+      }
+      let request;
+      try {
+        request = await this.flow.localRequest(vault.id);
+      } catch (error) {
+        this.renderRestart(vault.id);
+        throw error;
+      }
+      if (request && request.status !== "canceled" && request.expiresAt > Date.now()) {
+        if (request.status === "approved" || request.status === "completed") {
+          this.bodyEl.createEl("p", { text: t("vault.accessApproved"), cls: "synch-connect-hint" });
+          this.passwordForm(vault.id, true, showMergeWarning);
+          return;
+        }
+        this.bodyEl.createEl("h3", { text: t("sharing.waiting"), cls: "synch-connect-status" });
+        this.bodyEl.createEl("p", { text: t("sharing.yourCode"), cls: "synch-connect-hint" });
+        const code = await this.flow.verificationCode(vault.id);
+        this.bodyEl.createEl("code", { text: code, cls: "synch-connect-code" });
+        this.addRowButton(this.row("synch-connect-secondary"), t("vault.copyCode"), async () => {
+          await this.copyVerificationCode(code);
+        });
+        this.addFooterButton(t("vault.checkApproval"), () => this.refresh());
+        const help = this.bodyEl.createEl("details", { cls: "synch-connect-help" });
+        help.createEl("summary", { text: t("vault.requestHelp") });
+        this.renderRestart(vault.id, help);
+        return;
+      }
+      if (request) {
+        this.renderRestart(vault.id);
+        return;
+      }
+      this.bodyEl.createEl("p", { text: t("sharing.requestHelp"), cls: "synch-connect-hint" });
+      this.addFooterButton(t("sharing.request"), async () => {
+        await this.flow.request(vault.id);
+        await this.refresh();
       });
-      this.primary(t("vault.checkApproval"), () => this.refresh());
-      const help = this.bodyEl.createEl("details", { cls: "synch-connect-help" });
-      help.createEl("summary", { text: t("vault.requestHelp") });
-      this.renderRestart(vault.id, help);
-      return;
+    } finally {
+      if (!this.busy) {
+        this.finishScreenTransition();
+      }
     }
-    if (request) {
-      this.renderRestart(vault.id);
-      return;
+  }
+
+  private async copyVerificationCode(code: string): Promise<void> {
+    const messages = { copied: t("vault.codeCopied"), copyFailed: t("vault.codeCopyFailed") };
+    if (await copyToClipboard(code, messages)) {
+      this.announcer?.polite(messages.copied, { repeat: true });
+    } else {
+      this.errorRegion.setError(messages.copyFailed);
     }
-    this.bodyEl.createEl("p", { text: t("sharing.requestHelp"), cls: "synch-connect-hint" });
-    this.primary(t("sharing.request"), async () => {
-      await this.flow.request(vault.id);
-      await this.refresh();
-    });
   }
 
   private renderRestart(vaultId: string, parent = this.bodyEl): void {
     parent.createEl("p", { text: t("sharing.restartHelp"), cls: "synch-connect-hint" });
-    this.addButton(this.row("synch-connect-secondary", parent), t("sharing.restart"), async () => {
+    this.addRowButton(this.row("synch-connect-secondary", parent), t("sharing.restart"), async () => {
       await this.flow.request(vaultId, true);
       await this.refresh();
     });
   }
 
-  private passwordForm(vaultId: string, enrollment: boolean): void {
+  private passwordForm(vaultId: string, enrollment: boolean, showMergeWarning: boolean): void {
     let password = "";
     let confirmation = "";
     let submitButton: ButtonComponent;
     const submit = async (): Promise<void> => {
-      this.connected = await this.flow.connect(vaultId, password, enrollment ? confirmation : undefined);
+      await this.flow.connect(vaultId, password, enrollment ? confirmation : undefined);
+      this.connected = true;
     };
-    this.row("synch-connect-field")
-      .setName(t(enrollment ? "sharing.setPassword" : "vault.password"))
-      .addText((text) => {
-        text.inputEl.type = "password";
-        text.inputEl.autocomplete = enrollment ? "new-password" : "current-password";
-        text.inputEl.setAttribute("aria-label", t(enrollment ? "sharing.setPassword" : "vault.password"));
-        text.setPlaceholder(t("vault.passwordPlaceholder")).onChange((value) => { password = value; });
-        submitOnEnter(text.inputEl, () => this.run(submit, submitButton));
-      });
-    if (enrollment) this.row("synch-connect-field")
-      .setName(t("vault.confirmPassword"))
-      .addText((text) => {
+    if (showMergeWarning) {
+      const warning = this.bodyEl.createDiv({ cls: "synch-connect-warning" });
+      const warningIcon = warning.createSpan({ cls: "synch-connect-warning-icon" });
+      setIcon(warningIcon, "triangle-alert");
+      warningIcon.setAttribute("aria-hidden", "true");
+      warning.createEl("p", { text: t("vault.nonEmptyPersonalWarning"), cls: "synch-connect-warning-text" });
+    }
+    let passwordInputEl!: HTMLInputElement;
+    const passwordRow = this.row("synch-connect-field")
+      .setName(t(enrollment ? "sharing.setPassword" : "vault.password"));
+    passwordRow.addText((text) => {
+      passwordInputEl = text.inputEl;
+      text.inputEl.type = "password";
+      text.inputEl.autocomplete = enrollment ? "new-password" : "current-password";
+      labelSettingControl(passwordRow, text.inputEl);
+      text.setPlaceholder(t("vault.passwordPlaceholder")).onChange((value) => { password = value; });
+      submitOnEnter(text.inputEl, () => submitButton.buttonEl.click());
+    });
+    addPasswordRevealToggle(passwordRow, passwordInputEl);
+    if (enrollment) {
+      let confirmInputEl!: HTMLInputElement;
+      const confirmRow = this.row("synch-connect-field")
+        .setName(t("vault.confirmPassword"));
+      confirmRow.addText((text) => {
+        confirmInputEl = text.inputEl;
         text.inputEl.type = "password";
         text.inputEl.autocomplete = "new-password";
-        text.inputEl.setAttribute("aria-label", t("vault.confirmPassword"));
+        labelSettingControl(confirmRow, text.inputEl);
         text.setPlaceholder(t("vault.passwordConfirmPlaceholder")).onChange((value) => { confirmation = value; });
-        submitOnEnter(text.inputEl, () => this.run(submit, submitButton));
+        submitOnEnter(text.inputEl, () => submitButton.buttonEl.click());
       });
-    submitButton = this.primary(t(enrollment ? "vault.saveAndConnect" : "vault.connect"), submit);
+      addPasswordRevealToggle(confirmRow, confirmInputEl);
+    }
+    submitButton = this.addFooterButton(
+      t(enrollment ? "vault.saveAndConnect" : "vault.connect"),
+      submit,
+    );
   }
 }

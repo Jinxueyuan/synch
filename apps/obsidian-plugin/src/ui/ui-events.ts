@@ -1,5 +1,6 @@
 export type SynchUiEvent =
+  | { type: "server-save-state-changed" }
   | { type: "sync-status-changed" }
   | { type: "storage-status-changed" }
-  | { type: "file-size-blocked-changed" }
-  | { type: "sync-log-changed" };
+  | { type: "blocked-file-changed" }
+  | { type: "conflict-count-changed" };

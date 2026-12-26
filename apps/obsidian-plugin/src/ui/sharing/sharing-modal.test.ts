@@ -1,7 +1,16 @@
 import { App } from "obsidian";
-import { beforeEach, expect, it, vi } from "vitest";
+import { beforeEach, expect, it, vi } from "bun:test";
 import type { RemoteVaultSession, SharingManager, SharingVault, VaultKeyRequest } from "@synch/sync-client/remote";
-import { getButtonComponents, getCreatedElements, getCreatedElementTexts, getNotices, getTextComponents, resetObsidianMocks } from "../../test-stubs/obsidian";
+import {
+  buttonTexts,
+  findLatestButton,
+  getCreatedElementTexts,
+  getCreatedElements,
+  getNotices,
+  getSettings,
+  getTextComponents,
+  resetObsidianMocks,
+} from "../../test-stubs/obsidian";
 import { t } from "../../i18n";
 import { SharingModal } from "./sharing-modal";
 
@@ -11,7 +20,7 @@ const request: VaultKeyRequest = {
   publicKey: "server-key", purpose: "enrollment", status: "approved",
   envelopeJson: null, approvedBy: "admin", createdAt: 1, expiresAt: 2,
 };
-function setup(connected = false) {
+function setup(connected = true) {
   const vault: SharingVault = {
     id: "vault", name: "test", personal: false, canManage: true,
     status: "active", shared: true, members: [],
@@ -21,29 +30,29 @@ function setup(connected = false) {
     userId: "me",
     client: {
       organizations: vi.fn(async () => [organization]),
-      requests: vi.fn(async (): Promise<VaultKeyRequest[]> => []),
+      requests: vi.fn(async (_vaultId: string): Promise<VaultKeyRequest[]> => []),
     },
     localRequest: vi.fn(async (): Promise<VaultKeyRequest | null> => null),
     recipientVerificationCode: vi.fn(async () => "verified-local-code"),
     approve: vi.fn(async () => {}),
   };
   const modal = new SharingModal(new App(), manager as unknown as SharingManager, () => connected ? { summary: { vaultId: vault.id }, remoteVaultKey: new Uint8Array(32) } as RemoteVaultSession : null, () => true, vi.fn());
-  return { organization, manager, modal };
+  return { organization, manager, modal, disconnect: () => { connected = false; } };
 }
 beforeEach(resetObsidianMocks);
 
 it("shows approval and refresh spinners until their requests complete", async () => {
-  const { manager, modal } = setup(true);
+  const { manager, modal } = setup();
   manager.client.requests.mockResolvedValue([{ ...request, userId: "member", status: "pending" }]);
   let finishApproval!: () => void;
   manager.approve.mockImplementation(() => new Promise((resolve) => { finishApproval = resolve; }));
   modal.open();
   await tick();
-  const approve = getButtonComponents().findLast((button) => button.text === t("sharing.approve"))!;
-  const spinners = () => getCreatedElements().filter((element) => element.classes.includes("synch-button-spinner"));
-  await approve.click();
+  const approve = findLatestButton(t("sharing.approve"))!;
+  const approval = approve.click();
   expect(approve.disabled).toBe(true);
-  expect(spinners()).toHaveLength(1);
+  expect(approve.buttonEl.classes).toContain("mod-loading");
+  expect(approve.buttonEl.ariaBusy).toBe("true");
   expect(getNotices()).toHaveLength(0);
   let finishRefresh!: () => void;
   manager.client.organizations.mockImplementation(() => new Promise((resolve) => {
@@ -55,24 +64,27 @@ it("shows approval and refresh spinners until their requests complete", async ()
     message: t("sharing.approved", { member: "member", vault: "test" }),
     timeout: 6000,
   }]);
-  const refresh = getButtonComponents().findLast((button) => button.text === t("sharing.refresh"))!;
+  const refresh = findLatestButton(t("sharing.refresh"))!;
   expect(refresh.disabled).toBe(true);
-  expect(spinners().length).toBeGreaterThan(0);
+  expect(refresh.buttonEl.classes).toContain("mod-loading");
+  expect(refresh.buttonEl.ariaBusy).toBe("true");
   await refresh.click();
   expect(manager.client.organizations).toHaveBeenCalledTimes(2);
   finishRefresh();
-  await tick();
+  await approval;
+  expect(approve.buttonEl.ariaBusy).toBe("false");
   expect(refresh.disabled).toBe(false);
-  expect(spinners()).toHaveLength(0);
+  expect(refresh.buttonEl.classes).not.toContain("mod-loading");
+  expect(refresh.buttonEl.ariaBusy).toBe("false");
 });
 
 it("reports approval failures without a success notification", async () => {
-  const { manager, modal } = setup(true);
+  const { manager, modal } = setup();
   manager.client.requests.mockResolvedValue([{ ...request, userId: "member", status: "pending" }]);
   manager.approve.mockRejectedValue(new Error("Invalid verification code"));
   modal.open();
   await tick();
-  await getButtonComponents().findLast((button) => button.text === t("sharing.approve"))!.click();
+  await findLatestButton(t("sharing.approve"))!.click();
   await tick();
   expect(getNotices()).toEqual([{ message: "Invalid verification code", timeout: 10000 }]);
 });
@@ -82,7 +94,7 @@ it("shows connection status and an empty state without tabs", async () => {
   modal.open();
   await tick();
   expect(getCreatedElementTexts()).toContain(t("sharing.noRequests"));
-  expect(getCreatedElementTexts()).toContain(t("sharing.notConnected"));
+  expect(getCreatedElementTexts()).toContain(t("sharing.connected"));
   const tabs = getCreatedElements().filter(element => element.attributes.role === "tab");
   expect(tabs).toHaveLength(0);
 });
@@ -94,17 +106,32 @@ it("leaves personal requests and password setup to Connect vault", async () => {
   await tick();
   expect(manager.recipientVerificationCode).not.toHaveBeenCalled();
   expect(getTextComponents()).toHaveLength(0);
-  expect(getButtonComponents().map(button => button.text)).not.toContain(t("sharing.restart"));
-  expect(getButtonComponents().map(button => button.text)).not.toContain(t("sharing.save"));
+  expect(buttonTexts()).not.toContain(t("sharing.restart"));
+  expect(buttonTexts()).not.toContain(t("save"));
+});
+
+it("does not offer password recovery approval to administrators", async () => {
+  const { manager, modal } = setup();
+  manager.client.requests.mockResolvedValue([{ ...request, userId: "member", status: "pending", purpose: "recovery" }]);
+  modal.open();
+  await tick();
+  expect(getTextComponents()).toHaveLength(0);
+  expect(buttonTexts()).not.toContain(t("sharing.approve"));
+  expect(getCreatedElementTexts()).toContain(t("sharing.noRequests"));
 });
 
 it("keeps member approval available to connected administrators", async () => {
-  const { manager, modal } = setup(true);
+  const { manager, modal } = setup();
   manager.client.requests.mockResolvedValue([{ ...request, userId: "member", status: "pending" }]);
   modal.open();
   await tick();
+  const codeInput = getTextComponents()[0]!;
+  const approvalSetting = getSettings().find((s) => s.descEl.text === t("sharing.approveHelp"))!;
   expect(getTextComponents().map(input => input.placeholder)).toEqual([t("sharing.code")]);
-  expect(getButtonComponents().map(button => button.text)).toContain(t("sharing.approve"));
+  expect(codeInput.inputEl.getAttribute("aria-label")).toBe(t("sharing.code"));
+  expect(codeInput.inputEl.getAttribute("aria-labelledby")).toBeNull();
+  expect(codeInput.inputEl.getAttribute("aria-describedby")).toBe(approvalSetting.descEl.id);
+  expect(buttonTexts()).toContain(t("sharing.approve"));
   expect(getCreatedElementTexts()).not.toContain(t("sharing.noRequests"));
 });
 
@@ -115,7 +142,7 @@ it("directs invited users to Connect vault without password or request controls"
   await tick();
   expect(getCreatedElementTexts()).toContain(t("sharing.connectToSetUp"));
   expect(getTextComponents()).toHaveLength(0);
-  expect(getButtonComponents().map(button => button.text)).not.toContain(t("sharing.request"));
+  expect(buttonTexts()).not.toContain(t("sharing.request"));
   expect(manager.client.requests).not.toHaveBeenCalled();
   expect(manager.localRequest).not.toHaveBeenCalled();
 });
@@ -134,5 +161,39 @@ it("explains an empty organization list", async () => {
   manager.client.organizations.mockResolvedValue([]);
   modal.open();
   await tick();
-  expect(getCreatedElementTexts()).toContain(t("sharing.noVaults"));
+  expect(getCreatedElementTexts()).toContain(t("sharing.unavailable"));
+});
+
+it("only lists and fetches requests for the connected vault across organizations", async () => {
+  const { manager, organization, modal } = setup();
+  const other = { ...organization.vaults[0]!, id: "other", name: "Other" };
+  manager.client.organizations.mockResolvedValue([
+    { ...organization, name: "Other team", vaults: [other] },
+    { ...organization, vaults: [{ ...other, id: "invited", status: "pending_key" }, ...organization.vaults] },
+  ]);
+  modal.open();
+  await tick();
+  expect(getCreatedElementTexts()).toContain("test");
+  expect(getCreatedElementTexts()).not.toContain("Other");
+  expect(getCreatedElementTexts()).not.toContain("Other team");
+  expect(manager.client.requests.mock.calls).toEqual([["vault"]]);
+});
+
+it("skips sharing lookups without a connection", async () => {
+  const { manager, modal } = setup(false);
+  modal.open();
+  await tick();
+  expect(getCreatedElementTexts()).toContain(t("sharing.notConnected"));
+  expect(manager.client.organizations).not.toHaveBeenCalled();
+  expect(manager.client.requests).not.toHaveBeenCalled();
+});
+
+it("does not approve a request after disconnecting", async () => {
+  const { manager, modal, disconnect } = setup();
+  manager.client.requests.mockResolvedValue([{ ...request, userId: "member", status: "pending" }]);
+  modal.open();
+  await tick();
+  disconnect();
+  await findLatestButton(t("sharing.approve"))!.click();
+  expect(manager.approve).not.toHaveBeenCalled();
 });

@@ -1,21 +1,38 @@
-import { describe, expect, it, vi } from "vitest";
-
 import { createPasswordWrappedRemoteVaultKey } from "@synch/vault-crypto";
-import type { StoredRemoteVaultKeySecret } from "./types";
-import type {
-  RemoteVaultBootstrapResponse,
-  RemoteVaultSummaryResponse,
-} from "./types";
-import { createManager, remoteVaultSummary } from "./manager-test-helpers";
+import { describe, expect, it, vi } from "bun:test";
+import { createManager, remoteVaultSummary } from "./__tests__/manager";
+import type { RemoteVaultBootstrapResponse, RemoteVaultSummaryResponse, StoredRemoteVaultKeySecret } from "./types";
+
+function bootstrapClient(createdWrapper: Awaited<ReturnType<typeof createPasswordWrappedRemoteVaultKey>>) {
+  return {
+    getRemoteVaultBootstrap: async (
+      _apiBaseUrl: string,
+      _sessionToken: string,
+      vaultId: string,
+    ): Promise<RemoteVaultBootstrapResponse> => ({
+      vault: remoteVaultSummary({ id: vaultId }),
+      wrappers: [
+        {
+          id: "wrapper-1",
+          vaultId,
+          keyVersion: 1,
+          kind: "password",
+          userId: "user-1",
+          envelope: createdWrapper.envelope,
+          createdAt: "2026-04-22T00:00:00.000Z",
+          revokedAt: null,
+        },
+      ],
+    }),
+  };
+}
 
 describe("RemoteVaultManager bootstrap", () => {
   it("lists remote vaults for bootstrap selection", async () => {
     const manager = createManager({
       remoteVaultClient: {
         listRemoteVaults: async (): Promise<RemoteVaultSummaryResponse> => ({
-          vaults: [
-            remoteVaultSummary(),
-          ],
+          vaults: [remoteVaultSummary()],
         }),
       },
     });
@@ -30,55 +47,46 @@ describe("RemoteVaultManager bootstrap", () => {
   it("connects the selected remote vault", async () => {
     const savedVaults: Array<StoredRemoteVaultKeySecret | null> = [];
     const createdWrapper = await createPasswordWrappedRemoteVaultKey("vault-password", {
-      kdfOverrides: {
-        memoryKiB: 8,
-        iterations: 1,
-        parallelism: 1,
-      },
+      kdfOverrides: { memoryKiB: 8, iterations: 1, parallelism: 1 },
     });
 
     const manager = createManager({
       savedVaults,
       remoteVaultClient: {
+        ...bootstrapClient(createdWrapper),
         listRemoteVaults: async (): Promise<RemoteVaultSummaryResponse> => ({
-          vaults: [
-            remoteVaultSummary(),
-          ],
-        }),
-        getRemoteVaultBootstrap: async (
-          _apiBaseUrl: string,
-          _sessionToken: string,
-          vaultId: string,
-        ): Promise<RemoteVaultBootstrapResponse> => ({
-          vault: remoteVaultSummary({ id: vaultId }),
-          wrappers: [
-            {
-              id: "wrapper-1",
-              vaultId,
-              keyVersion: 1,
-              kind: "password",
-              userId: "user-1",
-              envelope: createdWrapper.envelope,
-              createdAt: "2026-04-22T00:00:00.000Z",
-              revokedAt: null,
-            },
-          ],
+          vaults: [remoteVaultSummary()],
         }),
       },
     });
 
     const summary = await manager.bootstrapRemoteVault({
-      vaultId: "vault-remote",
-      password: "vault-password",
+      vaultId: "vault-remote", password: "vault-password",
     });
 
     expect(summary.vaultId).toBe("vault-remote");
     expect(summary.vaultName).toBe("Remote");
     expect(savedVaults[savedVaults.length - 1]?.remoteVaultKey).toBeInstanceOf(Uint8Array);
-    expect(manager.getRemoteVaultStatus()).toEqual({
-      state: "loaded",
-      label: "Remote",
+    expect(manager.getRemoteVaultStatus()).toEqual({ state: "loaded", label: "Remote" });
+  });
+
+  it("does not announce a connection if the host clears the session during refresh", async () => {
+    const wrapper = await createPasswordWrappedRemoteVaultKey("vault-password", {
+      kdfOverrides: { memoryKiB: 8, iterations: 1, parallelism: 1 },
     });
+    const refreshUi = vi.fn();
+    const notify = vi.fn();
+    const manager = createManager({
+      refreshUi,
+      notify,
+      remoteVaultClient: bootstrapClient(wrapper),
+    });
+    refreshUi.mockImplementationOnce(() => manager.clearSession());
+
+    await expect(
+      manager.bootstrapRemoteVault({ vaultId: "vault-remote", password: "vault-password" }),
+    ).rejects.toThrow("Vault session is not loaded.");
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it("does not persist or activate a key when host safety changes during bootstrap", async () => {
@@ -115,44 +123,14 @@ describe("RemoteVaultManager bootstrap", () => {
   it("reports a friendly error when the password cannot unwrap the vault key", async () => {
     const savedVaults: Array<StoredRemoteVaultKeySecret | null> = [];
     const createdWrapper = await createPasswordWrappedRemoteVaultKey("vault-password", {
-      kdfOverrides: {
-        memoryKiB: 8,
-        iterations: 1,
-        parallelism: 1,
-      },
+      kdfOverrides: { memoryKiB: 8, iterations: 1, parallelism: 1 },
     });
 
-    const manager = createManager({
-      savedVaults,
-      remoteVaultClient: {
-        getRemoteVaultBootstrap: async (
-          _apiBaseUrl: string,
-          _sessionToken: string,
-          vaultId: string,
-        ): Promise<RemoteVaultBootstrapResponse> => ({
-          vault: remoteVaultSummary({ id: vaultId }),
-          wrappers: [
-            {
-              id: "wrapper-1",
-              vaultId,
-              keyVersion: 1,
-              kind: "password",
-              userId: "user-1",
-              envelope: createdWrapper.envelope,
-              createdAt: "2026-04-22T00:00:00.000Z",
-              revokedAt: null,
-            },
-          ],
-        }),
-      },
-    });
+    const manager = createManager({ savedVaults, remoteVaultClient: bootstrapClient(createdWrapper) });
 
     await expect(
-      manager.bootstrapRemoteVault({
-        vaultId: "vault-remote",
-        password: "wrong-password",
-      }),
-    ).rejects.toThrow();
+      manager.bootstrapRemoteVault({ vaultId: "vault-remote", password: "wrong-password" }),
+    ).rejects.toThrow("Unable to unlock vault. Check the password and try again.");
     expect(savedVaults).toEqual([]);
   });
 });

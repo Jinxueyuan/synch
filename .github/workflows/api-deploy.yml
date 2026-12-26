@@ -2,6 +2,17 @@ name: Deploy API
 
 on:
   workflow_dispatch:
+    inputs:
+      migration_timing:
+        description: When to apply D1 migrations relative to Worker deployment.
+        type: choice
+        required: true
+        default: before
+        options: [before, after]
+      skip_sync_e2e:
+        description: Skip sync integration and CLI E2E checks before deployment.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -11,50 +22,90 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  sync-e2e:
-    uses: ./.github/workflows/sync-e2e.yml
-
-  deploy:
-    needs: sync-e2e
+  release:
     runs-on: ubuntu-latest
-
+    permissions:
+      contents: write
+    outputs:
+      revision: ${{ steps.commit.outputs.revision || github.sha }}
+      publish: ${{ steps.commit.outcome == 'success' }}
+      attempt: ${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@v6
-
-      - uses: pnpm/action-setup@v6
         with:
-          version: 10.33.0
-
-      - uses: actions/setup-node@v6
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
         with:
-          node-version: 24
-          cache: pnpm
+          bun-version-file: .bun-version
+      - id: commit
+        if: github.repository == 'hjinco/synch' && github.ref == 'refs/heads/main'
+        run: bun --no-env-file .github/scripts/promote-api-image-commit.mjs
 
-      - run: pnpm install --frozen-lockfile
+  api:
+    needs: release
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/api-ci.yml
+    with:
+      ref: ${{ needs.release.outputs.revision }}
 
-      - run: pnpm check:api-lockfile
+  bindings:
+    needs: release
+    if: ${{ !inputs.skip_sync_e2e && needs.release.outputs.publish == 'true' }}
+    uses: ./.github/workflows/sync-bindings.yml
+    with:
+      ref: ${{ needs.release.outputs.revision }}
 
-      - run: pnpm -C apps/api check:vault-crypto
+  wasm:
+    needs: [release, bindings]
+    if: >-
+      !cancelled() && !inputs.skip_sync_e2e && needs.release.result == 'success' &&
+      (needs.release.outputs.publish != 'true' || needs.bindings.result == 'success')
+    uses: ./.github/workflows/sync-tests.yml
+    with:
+      ref: ${{ needs.release.outputs.revision }}
+      shared: ${{ needs.bindings.outputs.attempt == github.run_attempt }}
+      runners: '[{"variant":"wasm"}]'
 
-      - run: pnpm -C apps/api typecheck
+  adaptive:
+    needs: release
+    if: ${{ !inputs.skip_sync_e2e }}
+    uses: ./.github/workflows/sync-tests.yml
+    with:
+      ref: ${{ needs.release.outputs.revision }}
+      runners: '[{"variant":"adaptive"}]'
 
-      - run: pnpm -C apps/api test:web
+  docker-upgrade:
+    needs: release
+    if: needs.release.outputs.publish == 'true'
+    permissions:
+      actions: read
+      contents: read
+    uses: ./.github/workflows/sync-docker-upgrade.yml
+    with:
+      ref: ${{ needs.release.outputs.revision }}
+      typecheck: ${{ inputs.skip_sync_e2e }}
+      shared: ${{ !inputs.skip_sync_e2e && needs.release.outputs.attempt == github.run_attempt }}
 
-      - run: pnpm -C apps/api test:unit
+  deploy:
+    needs: [release, api, wasm, adaptive, docker-upgrade]
+    if: |
+      !cancelled() && needs.release.result == 'success' && needs.api.result == 'success' &&
+      needs.wasm.result == (inputs.skip_sync_e2e && 'skipped' || 'success') &&
+      needs.adaptive.result == (inputs.skip_sync_e2e && 'skipped' || 'success') &&
+      needs.docker-upgrade.result == (needs.release.outputs.publish == 'true' && 'success' || 'skipped')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.release.outputs.revision }}
+          persist-credentials: false
 
-      - run: pnpm -C apps/api test:e2e:node
-
-      - run: pnpm -C apps/api test:integration:cloudflare
-        env:
-          BETTER_AUTH_URL: http://127.0.0.1:8787
-          BETTER_AUTH_SECRET: ci-better-auth-secret-that-is-long-enough
-          SYNC_TOKEN_SECRET: ci-sync-token-secret-that-is-long-enough
-
-      - name: Build Node artifact
-        run: pnpm -C apps/api build:node
-
-      - name: Build Cloudflare managed artifact
-        run: pnpm -C apps/api build:cloudflare:managed
+      - uses: ./.github/actions/setup-js
+        with:
+          cache-scope: api
+      - run: pnpm install --frozen-lockfile --filter @synch/api...
 
       - name: Validate deployment configuration
         run: |
@@ -70,8 +121,33 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
 
-      - name: Deploy API
-        run: pnpm -C apps/api deploy:cloudflare:managed
+      - name: Deploy managed API
+        shell: bash
         env:
+          MIGRATION_TIMING: ${{ inputs.migration_timing }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          case "$MIGRATION_TIMING" in
+            before)
+              pnpm -C apps/api db:migrate:cloudflare:managed
+              pnpm -C apps/api deploy:cloudflare:managed
+              ;;
+            after)
+              pnpm -C apps/api deploy:cloudflare:managed
+              pnpm -C apps/api db:migrate:cloudflare:managed
+              ;;
+            *) echo "Invalid migration timing" >&2; exit 1 ;;
+          esac
+
+  publish-image:
+    needs: [release, deploy, docker-upgrade]
+    if: >-
+      !cancelled() && needs.release.result == 'success' &&
+      needs.deploy.result == 'success' && needs.docker-upgrade.result == 'success'
+    with:
+      revision: ${{ needs.release.outputs.revision }}
+    permissions:
+      contents: write
+      packages: write
+    uses: ./.github/workflows/api-image.yml

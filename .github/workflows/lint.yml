@@ -1,0 +1,30 @@
+name: Bun lint
+
+on:
+  workflow_call:
+    secrets:
+      TURBO_REMOTE_CACHE_SIGNATURE_KEY:
+        required: false
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+env:
+  SYNCH_TURBO_TEAM: ${{ vars.TURBO_TEAM }}
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-js
+      - run: pnpm install --frozen-lockfile
+      - run: |
+          pnpm -C apps/api cf-typegen
+          echo "SYNCH_WORKER_TYPES_HASH=$(sha256sum apps/api/worker-configuration.d.ts | cut -d' ' -f1)" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/run-turbo
+        with:
+          tasks: "//#lint"
+          signing-key: ${{ secrets.TURBO_REMOTE_CACHE_SIGNATURE_KEY }}

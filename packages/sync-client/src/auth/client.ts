@@ -3,7 +3,8 @@ import {
   extractErrorMessage,
   stripTrailingSlash,
   type HttpClient,
-} from "../http/request";
+  type HttpRequestInput,
+} from "@synch/sync-transport/http";
 
 export interface DeviceAuthorizationStart {
   deviceCode: string;
@@ -42,20 +43,12 @@ export interface AuthenticatedUserSession {
   name: string;
 }
 
-type DeviceTokenSuccess = {
-  access_token: string;
-  token_type: string;
-  expires_in: number;
-  scope: string;
-};
-
 type DeviceTokenError = {
   error?: string;
   error_description?: string;
 };
 
 type SessionResponse = {
-  session?: { id: string };
   user?: {
     id: string;
     email: string;
@@ -74,36 +67,16 @@ export class AuthClient {
   }
 
   async startDeviceAuthorization(apiBaseUrl: string): Promise<DeviceAuthorizationStart> {
-    const response = await this.httpClient.request({
-      url: `${stripTrailingSlash(apiBaseUrl)}/api/auth/device/code`,
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        client_id: this.clientId,
-      }),
-    });
+    const response = await this.postDevice(apiBaseUrl, "code", {});
 
     if (response.status !== 200) {
       const detail =
         extractErrorMessage(response.json) || extractErrorCode(response.json);
-      throw new Error(
-        detail
-          ? `device authorization failed with status ${response.status}: ${detail}`
-          : `device authorization failed with status ${response.status}`,
-      );
+      const message = `device authorization failed with status ${response.status}`;
+      throw new Error(detail ? `${message}: ${detail}` : message);
     }
 
-    const json = (response.json ?? {}) as Partial<{
-      device_code: string;
-      user_code: string;
-      verification_uri: string;
-      verification_uri_complete: string;
-      expires_in: number;
-      interval: number;
-    }>;
-
+    const json = (response.json ?? {}) as Record<string, unknown>;
     if (
       typeof json.device_code !== "string" ||
       typeof json.user_code !== "string" ||
@@ -129,21 +102,13 @@ export class AuthClient {
     apiBaseUrl: string,
     deviceCode: string,
   ): Promise<DeviceAuthorizationPollResult> {
-    const response = await this.httpClient.request({
-      url: `${stripTrailingSlash(apiBaseUrl)}/api/auth/device/token`,
-      method: "POST",
-      headers: {
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({
-        grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-        device_code: deviceCode,
-        client_id: this.clientId,
-      }),
+    const response = await this.postDevice(apiBaseUrl, "token", {
+      grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+      device_code: deviceCode,
     });
 
     if (response.status === 200) {
-      const json = response.json as Partial<DeviceTokenSuccess>;
+      const json = response.json as Record<string, unknown>;
       if (
         typeof json.access_token !== "string" ||
         typeof json.expires_in !== "number" ||
@@ -201,8 +166,7 @@ export class AuthClient {
     apiBaseUrl: string,
     sessionToken: string,
   ): Promise<AuthenticatedUserSession | null> {
-    const response = await this.httpClient.request({
-      url: `${stripTrailingSlash(apiBaseUrl)}/api/auth/get-session`,
+    const response = await this.requestAuth(apiBaseUrl, "get-session", {
       method: "GET",
       headers: sessionToken.trim()
         ? {
@@ -228,8 +192,7 @@ export class AuthClient {
   }
 
   async signOut(apiBaseUrl: string, sessionToken: string): Promise<void> {
-    await this.httpClient.request({
-      url: `${stripTrailingSlash(apiBaseUrl)}/api/auth/sign-out`,
+    await this.requestAuth(apiBaseUrl, "sign-out", {
       method: "POST",
       headers: {
         "content-type": "application/json",
@@ -237,5 +200,24 @@ export class AuthClient {
       },
       body: JSON.stringify({}),
     });
+  }
+
+  private postDevice(apiBaseUrl: string, action: "code" | "token", fields: Record<string, string>) {
+    return this.requestAuth(apiBaseUrl, `device/${action}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ...fields, client_id: this.clientId }),
+    });
+  }
+
+  private async requestAuth(apiBaseUrl: string, path: string, options: Omit<HttpRequestInput, "url">) {
+    const base = stripTrailingSlash(apiBaseUrl);
+    const response = await this.httpClient.request({ ...options, url: `${base}/v1/auth/${path}` });
+    // Plugins can update before self-hosted servers. Retry only the router's unknown-route
+    // response so an error from an auth endpoint never causes a second login or logout request.
+    if (response.status === 404 && extractErrorCode(response.json) === "not_found") {
+      return this.httpClient.request({ ...options, url: `${base}/api/auth/${path}` });
+    }
+    return response;
   }
 }

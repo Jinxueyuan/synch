@@ -1,50 +1,63 @@
-# @synch/cli
+# Synch CLI
 
-Headless CLI for Synch, the end-to-end encrypted Obsidian Sync alternative. It
-drives `@synch/sync-client` with Node host adapters so a vault directory can be
-synchronized from servers, containers, or scripts without Obsidian.
+**Experimental.** Any update may change commands or the local database format and break compatibility with existing scripts or sync state.
 
-Requires Node.js >= 22.5 (`node:sqlite`, global `fetch`/`WebSocket`/WebCrypto).
-
-## Commands
+Sync a vault directory from a terminal using the same encryption and sync engine as the Obsidian plugin. Build the standalone executable with the repository's pinned Rust toolchain.
 
 ```sh
-synch login                          # device-code sign-in (prints URL + code)
-synch logout                         # sign out, clear stored keys
-synch vault connect --vault-id <id>  # unlock a remote vault for a directory
-synch pull                           # download only; never upload local changes
-synch sync                           # one-shot synchronization
-synch watch                          # keep syncing until interrupted or stopped by a terminal sync error
-synch status                         # account, vault, and sync state
+cargo install --locked --path apps/cli
+synch login --api-url https://api.synch.run
+synch vault list
+synch --vault ~/Notes vault connect
+synch --vault ~/Notes sync
 ```
 
-`synch pull` never scans for local changes and never uploads pending local
-mutations. Remote versions replace differing files in the target directory, so
-use it only for read-only replicas or backup staging directories.
+`login` prints a browser verification URL and device code. `vault connect` accepts `--vault-id <id>`, a vault name or ID, or prompts interactively when run in a terminal. It prompts for the vault password and accepts a line from standard input when used in a pipeline with `--vault-id <id>`. Commands default to the current directory. The API origin is selected from `--api-url`, `SYNCH_API_URL`, the saved login, the build-time `SYNCH_API_BASE_URL`, then `http://127.0.0.1:8787`. Each saved session belongs to its API origin.
 
-Common options: `--vault <path>` (default: current directory) and
-`--api-url <url>` (or the `SYNCH_API_URL` environment variable). The API URL
-is saved with the session token after a successful login. Subsequent commands
-use `--api-url`, then `SYNCH_API_URL`, then the saved login URL, then the default
-`http://127.0.0.1:8787`, in that order. A token saved for another API URL is not
-sent to an overridden server; log in again to replace the single saved login.
-Existing credentials without an API URL retain the previous resolution behavior;
-the URL is saved after their session is successfully verified. Logout clears
-both the token and its URL.
+| Command | Behavior |
+| --- | --- |
+| `login` | Authorize this CLI using a browser. |
+| `logout` | Sign out and clear saved vault keys. |
+| `vault list` | List remote vaults available to the signed-in account. |
+| `vault connect [--vault-id <id> \| <vault>]` | Unlock the remote vault for the selected directory. |
+| `vault disconnect` | Disconnect the directory and forget its saved vault key. Stop any running sync or watch process first. |
+| `sync` | Scan the directory, reconcile edits with the server and exit. |
+| `pull` | Download remote changes. Use a replica or backup staging directory because remote versions can overwrite local edits. |
+| `watch` | Synchronize until interrupted or stopped by a terminal sync error. |
+| `status` | Show the API server version, account, remote vault, cursor and pending changes. Older or unreachable servers show `unknown` for the version. Available while another process watches the vault. |
 
-## State layout
+Disconnecting leaves local files and recovery data in place. Reconnecting to the same vault on the same server resumes the previous sync state. Connecting to a different vault or server starts a fresh replica and retires the previous one. **Review the folder before syncing. Its files can be uploaded to the new vault.** Use a separate directory to keep the two vaults independent.
 
-- `<vault>/.synch/sync.sqlite` — local sync store (`node:sqlite`), never synced.
-- `<vault>/.synch/cli.lock` — exclusive per-vault process lock with stale-lock
-  recovery.
-- `~/.config/synch/credentials.json` (XDG-aware, `chmod 600`) — session token
-  and per-vault remote vault keys, stored outside the vault.
+The CLI sends its version in the WebSocket `hello` when syncing. If the server closes the connection with code `4406`, the command stops and asks you to update the CLI. This stops `watch` without reconnecting. The current CLI accepts older servers that omit `apiVersion` in `hello_ack`. Account commands and `status` do not require a sync version check.
+
+If you host your own server, use `synch status` to check its version. See the [server update guide](../../docs/server-upgrade.md) for Cloudflare and Docker instructions.
+
+## Local storage
+
+The CLI and native apps use the same per-user Synch data directory.
+
+| Platform | Default directory |
+| --- | --- |
+| macOS | `~/Library/Application Support/Synch` |
+| Linux | `$XDG_DATA_HOME/synch` (defaults to `~/.local/share/synch`) |
+| Windows | `%LOCALAPPDATA%\Synch` |
+
+Set `SYNCH_DATA_DIR` to an absolute directory to select a separate profile. Use the same profile in all native clients working on a folder. The data directory and the vault must be separate directory trees.
+
+Each connected folder gets its own local ID and `vaults/<local-id>/sync.sqlite`. This database contains the cursor, queued edits, encrypted blobs and recovery journals. The adjacent `writer.lock` allows one native writer at a time. Run `synch status` to see the active state directory, including while `watch` is running.
+
+`vaults.sqlite` records each folder’s filesystem identity and last connected path. A rename on the same volume retains the replica when the filesystem supplies a stable directory ID. Connect a copied or replaced folder to register a fresh replica. Login and unlocked keys are kept separately in `credentials.json`, with owner-only file permissions on Unix.
+
+The vault holds temporary files for atomic installation and interrupted merges. Filesystems without a usable directory creation time or file ID also use a small identifier in `.synch/directory-id`. Synch excludes `.synch` and symlinks below the vault root. Incomplete scans stop before inaccessible files can be treated as deletions.
 
 ## Development
 
+Install [cargo-nextest](https://nexte.st/docs/installation/pre-built-binaries/) for the test suite.
+
 ```sh
-pnpm -C apps/cli dev -- status       # run from sources via tsx
-pnpm -C apps/cli test                # vitest
-pnpm -C apps/cli typecheck           # tsgo
-pnpm -C apps/cli build               # bundle to dist/synch.js
+cargo run --locked -p synch-cli -- --help
+cargo nextest run --locked -p synch-cli -p sync-native
+pnpm build:cli
 ```
+
+The release executable is `target/release/synch` (`synch.exe` on Windows).

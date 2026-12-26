@@ -1,0 +1,18 @@
+export { mapVaultApplicationError } from "./error-mapper";
+export { vaultKeyEnvelopeSchema } from "./keys/envelope";
+export { vaultEnrollmentStatus } from "./policy";
+export { CoordinatorPurgeWriter } from "./purge/coordinator";
+export type { CoordinatorPurgeTransport } from "./purge/coordinator";
+export { createPurgeJobStore } from "./storage/purge-jobs";
+export { VaultPurgeService } from "./purge/run";
+export type { VaultRetentionEmailMessage } from "./queue-messages";
+export { VaultRetentionEmailConsumer } from "./retention/consumer";
+export { EmailRetentionNotificationSender } from "./retention/email";
+export type { RetentionEmailQueue } from "./retention/queue";
+export { RunVaultRetentionService } from "./retention/run";
+export type { VaultInactivityNotice } from "./retention/types";
+export { registerVaultRoutes } from "./routes";
+export { createVaultOperations } from "./service";
+export type { VaultService } from "./service";
+export { createVaultStore } from "./storage";
+export type { AccessibleVaultRecord, VaultKeyEnvelope } from "./types";

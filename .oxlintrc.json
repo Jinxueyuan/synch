@@ -1,0 +1,22 @@
+{
+  "plugins": ["unicorn", "typescript", "oxc"],
+  "ignorePatterns": [
+    "apps/api/scripts/update-jsonc-parser.mjs",
+    "apps/api/web/vendor/vault-crypto.js",
+    "apps/api/web/src/routeTree.gen.ts"
+  ],
+  "overrides": [
+    {
+      "files": ["packages/sync-runtime/src/**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts}"],
+      "rules": {
+        "eslint/no-restricted-imports": ["error", {
+          "paths": [{ "name": "obsidian", "message": "Supply Obsidian APIs through the plugin host adapter." }]
+        }]
+      }
+    },
+    {
+      "files": ["**/*.test.{ts,tsx}"],
+      "rules": { "typescript/unbound-method": "off" }
+    }
+  ]
+}

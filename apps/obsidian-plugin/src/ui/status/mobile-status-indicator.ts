@@ -1,27 +1,22 @@
 import { setIcon, type Plugin } from "obsidian";
 
 import { t } from "../../i18n";
-import { formatSyncStatusLabel } from "../../i18n/sync-status";
 import {
-  getStatusBarStateClass,
-  openSynchSettings,
-  type SynchStatusBarState,
+  setSyncStateClass,
+  updateStatusAttributes,
+  type SynchStatusBarController,
 } from "./status-bar";
-
-const MOBILE_STATUS_INDICATOR_STATE_CLASSES = [
-  "synch-status-attention-needed",
-  "synch-status-update-required",
-  "synch-status-storage-warning",
-  "synch-status-storage-needs-more",
-];
+import { openSynchStatusMenu } from "./status-menu";
 
 export class SynchMobileStatusIndicator {
   private indicator: HTMLElement | null = null;
   private icon: HTMLElement | null = null;
+  private conflictsOnly = false;
+  private conflictBadge: HTMLElement | null = null;
 
   constructor(
     private readonly plugin: Plugin,
-    private readonly state: SynchStatusBarState,
+    private readonly state: SynchStatusBarController,
     private readonly rootEl: HTMLElement | null = null,
   ) {}
 
@@ -32,17 +27,26 @@ export class SynchMobileStatusIndicator {
     });
     this.indicator.setAttribute("type", "button");
     this.indicator.setAttribute("role", "button");
+    this.indicator.setAttribute("aria-haspopup", "menu");
     this.icon = this.indicator.createSpan({
       cls: "synch-mobile-status-indicator-icon",
     });
     this.icon.setAttribute("aria-hidden", "true");
     this.plugin.registerDomEvent(this.indicator, "click", () => {
-      openSynchSettings(this.plugin);
+      if (!this.indicator) {
+        return;
+      }
+      if (this.conflictsOnly) {
+        void this.state.openConflictPane();
+        return;
+      }
+      openSynchStatusMenu(this.plugin, this.state, this.indicator);
     });
     this.plugin.register(() => {
       this.indicator?.remove();
       this.indicator = null;
       this.icon = null;
+      this.conflictBadge = null;
     });
     this.refresh();
   }
@@ -52,47 +56,34 @@ export class SynchMobileStatusIndicator {
       return;
     }
 
-    const state = this.state.getSyncState();
-    const syncStatusLabel = formatSyncStatusLabel(state, this.state.getSyncPercent(), this.state.getSyncProgress?.());
-    const storageState = this.state.getStorageDisplayState();
-    const hasStorageWarning = storageState !== "normal";
-    const needsMoreStorage = storageState === "needs_more_storage";
-    const shouldShow =
-      hasStorageWarning || state === "attention_needed" || state === "update_required";
-
-    for (const className of MOBILE_STATUS_INDICATOR_STATE_CLASSES) {
-      this.indicator.removeClass(className);
-    }
-    this.indicator.addClass("synch-mobile-status-indicator");
-    this.indicator.toggleClass("synch-mobile-status-indicator-hidden", !shouldShow);
-    this.indicator.toggleClass(
-      "synch-status-storage-warning",
-      storageState === "near_limit",
+    const { state, hasStorageWarning, icon, conflictCount } = updateStatusAttributes(
+      this.indicator,
+      this.state,
     );
-    this.indicator.toggleClass(
-      "synch-status-storage-needs-more",
-      needsMoreStorage,
-    );
-    if (!hasStorageWarning && (state === "attention_needed" || state === "update_required")) {
-      this.indicator.addClass(getStatusBarStateClass(state));
-    }
-    this.indicator.setAttribute(
-      "aria-label",
-      needsMoreStorage
-        ? t("storage.needsMore")
-        : hasStorageWarning
-          ? t("status.storageAlmostFull")
-        : syncStatusLabel,
-    );
-    this.indicator.setAttribute("data-synch-sync-state", state);
-    this.indicator.setAttribute("data-synch-sync-percent", String(this.state.getSyncPercent()));
-    this.indicator.setAttribute(
-      "data-synch-storage-warning",
-      hasStorageWarning ? "true" : "false",
-    );
-    this.indicator.setAttribute("data-synch-storage-state", storageState);
+    const hasConflicts = conflictCount > 0;
+    const isIdleState = state === "up_to_date" || state === "not_ready";
+    const shouldHide = !hasStorageWarning && !hasConflicts && isIdleState;
+    this.indicator.toggleClass("synch-mobile-status-indicator-hidden", shouldHide);
+    setSyncStateClass(this.indicator, hasStorageWarning ? null : state);
+    this.conflictsOnly = !hasStorageWarning && isIdleState && hasConflicts;
     if (this.icon) {
-      setIcon(this.icon, "triangle-alert");
+      setIcon(this.icon, this.conflictsOnly ? "git-merge" : icon);
+    }
+
+    if (this.conflictsOnly) {
+      this.indicator.setAttribute("aria-label", t("conflict.badge", { count: conflictCount }));
+    }
+
+    if (hasConflicts) {
+      if (!this.conflictBadge) {
+        this.conflictBadge = this.indicator.createSpan({
+          cls: "synch-mobile-status-indicator-badge",
+        });
+      }
+      this.conflictBadge.setText(String(conflictCount));
+    } else if (this.conflictBadge) {
+      this.conflictBadge.remove();
+      this.conflictBadge = null;
     }
   }
 }

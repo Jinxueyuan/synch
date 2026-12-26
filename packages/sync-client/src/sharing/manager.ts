@@ -1,16 +1,18 @@
 import {
   createKeyTransferReceiver,
-  keyTransferVerificationCode,
-  encryptVaultKeyForReceiver,
+  isTransferPublicKey,
   decryptTransferredVaultKey,
-  wrapRemoteVaultKeyWithPassword,
+  encryptVaultKeyForReceiver,
+  keyTransferVerificationCode,
   unwrapRemoteVaultKeyWithPassword,
-  validateVaultPassword,
-  type RemoteVaultKeyEnvelope,
+  wrapRemoteVaultKeyWithPassword,
   type KeyTransferEnvelope,
-  type KeyTransferContext,
+  type RemoteVaultKeyEnvelope,
 } from "@synch/vault-crypto";
 import { SharingClient, type VaultKeyRequest } from "./client";
+import { transferContext, validatePassword, verifyRecipient } from "./request";
+
+const START_NEW_REQUEST = "Start a new request on this device.";
 
 export interface StoredKeyReceiver {
   id: string;
@@ -34,28 +36,29 @@ export class SharingManager {
   private scope(vaultId: string) {
     return JSON.stringify([this.client.apiBaseUrl, this.userId, vaultId]);
   }
-  private context(request: VaultKeyRequest): KeyTransferContext {
-    return {
-      requestId: request.id,
-      vaultId: request.vaultId,
-      userId: request.userId,
-      accessVersion: request.accessVersion,
-    };
-  }
   async localRequest(vaultId: string): Promise<VaultKeyRequest | null> {
     const receiver = await this.secrets.read(this.scope(vaultId));
-    if (!receiver || receiver.expiresAt <= Date.now()) return null;
+    if (
+      !receiver ||
+      receiver.expiresAt <= Date.now() ||
+      (!receiver.preparedEnvelope && !isTransferPublicKey(receiver.publicKey))
+    )
+      return null;
     const request = await this.client.getRequest(vaultId, receiver.id);
-    this.verifyRecipient(request, vaultId, receiver);
+    verifyRecipient(request, vaultId, this.userId, receiver);
     return request;
   }
   async begin(vaultId: string): Promise<VaultKeyRequest> {
     const scope = this.scope(vaultId);
     let receiver = await this.secrets.read(scope);
-    if (!receiver || receiver.expiresAt <= Date.now()) {
+    if (
+      !receiver ||
+      receiver.expiresAt <= Date.now() ||
+      !isTransferPublicKey(receiver.publicKey)
+    ) {
       receiver = {
         id: crypto.randomUUID(),
-        ...(await createKeyTransferReceiver()),
+        ...createKeyTransferReceiver(),
         expiresAt: Date.now() + 48 * 60 * 60 * 1000,
       };
       // Persist before sending. A network error must not orphan the private key.
@@ -66,8 +69,8 @@ export class SharingManager {
       receiver.id,
       receiver.publicKey,
     );
-    this.verifyRecipient(request, vaultId, receiver);
-    if (request.status === "canceled" || request.expiresAt <= Date.now()) {
+    verifyRecipient(request, vaultId, this.userId, receiver);
+    if (isCanceledOrExpired(request)) {
       await this.secrets.write(scope, null);
       throw new Error(
         "The request expired or was canceled. Start a new request.",
@@ -82,17 +85,13 @@ export class SharingManager {
   async verificationCode(request: VaultKeyRequest): Promise<string> {
     return keyTransferVerificationCode(
       request.publicKey,
-      this.context(request),
+      transferContext(request),
     );
   }
   async recipientVerificationCode(vaultId: string): Promise<string> {
     const request = await this.localRequest(vaultId);
-    if (
-      !request ||
-      request.status === "canceled" ||
-      request.expiresAt <= Date.now()
-    )
-      throw new Error("Start a new request on this device.");
+    if (!request || isCanceledOrExpired(request))
+      throw new Error(START_NEW_REQUEST);
     return this.verificationCode(request);
   }
   async approve(
@@ -114,7 +113,7 @@ export class SharingManager {
     const envelope = await encryptVaultKeyForReceiver(
       remoteVaultKey,
       request.publicKey,
-      this.context(request),
+      transferContext(request),
     );
     await this.client.approve(request, envelope);
   }
@@ -123,13 +122,13 @@ export class SharingManager {
     password: string,
     confirmPassword: string,
   ): Promise<void> {
-    this.validatePassword(password, confirmPassword);
+    validatePassword(password, confirmPassword);
     const scope = this.scope(vaultId);
     const receiver = await this.secrets.read(scope);
     if (!receiver || receiver.expiresAt <= Date.now())
-      throw new Error("Start a new request on this device.");
+      throw new Error(START_NEW_REQUEST);
     const request = await this.client.getRequest(vaultId, receiver.id);
-    this.verifyRecipient(request, vaultId, receiver);
+    verifyRecipient(request, vaultId, this.userId, receiver);
     if (
       request.expiresAt <= Date.now() ||
       !["approved", "completed"].includes(request.status)
@@ -146,11 +145,11 @@ export class SharingManager {
       );
     } else {
       if (!request.envelopeJson || request.status !== "approved")
-        throw new Error("Start a new request on this device.");
+        throw new Error(START_NEW_REQUEST);
       key = await decryptTransferredVaultKey(
         JSON.parse(request.envelopeJson) as KeyTransferEnvelope,
         receiver.privateKey,
-        this.context(request),
+        transferContext(request),
       );
     }
     try {
@@ -174,31 +173,14 @@ export class SharingManager {
     password: string,
     confirmPassword: string,
   ): Promise<void> {
-    this.validatePassword(password, confirmPassword);
+    validatePassword(password, confirmPassword);
     const envelope = await wrapRemoteVaultKeyWithPassword(password, key, {
       binding: { vaultId, userId: this.userId },
     });
     await this.client.changePassword(vaultId, envelope);
   }
-  private verifyRecipient(
-    request: VaultKeyRequest,
-    vaultId: string,
-    receiver: StoredKeyReceiver,
-  ) {
-    if (
-      request.id !== receiver.id ||
-      request.userId !== this.userId ||
-      request.vaultId !== vaultId ||
-      request.publicKey !== receiver.publicKey
-    )
-      throw new Error(
-        "The key request does not match this device and account.",
-      );
-  }
-  private validatePassword(password: string, confirmPassword: string) {
-    if (password !== confirmPassword)
-      throw new Error("Passwords do not match.");
-    const result = validateVaultPassword(password);
-    if (!result.ok) throw new Error(result.message);
-  }
+}
+
+function isCanceledOrExpired(request: VaultKeyRequest): boolean {
+  return request.status === "canceled" || request.expiresAt <= Date.now();
 }

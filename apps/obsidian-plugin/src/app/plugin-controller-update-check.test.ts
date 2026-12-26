@@ -1,66 +1,31 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
 
 import {
-  Plugin,
   resetObsidianMocks,
   setRequestUrlMock,
 } from "../test-stubs/obsidian";
-import { DEFAULT_SYNC_FILE_RULES, DEFAULT_VAULT_CONFIG_SYNC_RULES } from "@synch/sync-client/core";
 
-import { SYNCH_SETTINGS_KEY, type SynchPluginSettings } from "../settings/schema";
-import { SynchPluginController } from "./plugin-controller";
+import { createPluginWithSettings, startPluginController } from "./__tests__/readiness-helpers";
 
-const TestPlugin = Plugin as unknown as new () => Plugin;
-
-function createPluginWithSettings(settings: SynchPluginSettings): Plugin & {
-  savedData: Record<string, unknown> | null;
-} {
-  const plugin = new TestPlugin() as Plugin & {
-    savedData: Record<string, unknown> | null;
-  };
-  plugin.savedData = null;
-  plugin.loadData = async () => ({
-    [SYNCH_SETTINGS_KEY]: settings,
-  });
-  plugin.saveData = async (value: unknown) => {
-    plugin.savedData = value as Record<string, unknown>;
-  };
-  return plugin;
-}
-
-function createOfficialCloudSettings(): SynchPluginSettings {
-  return {
-    apiBaseUrl: "https://api.synch.run",
-    fileRules: DEFAULT_SYNC_FILE_RULES,
-    vaultConfigSync: DEFAULT_VAULT_CONFIG_SYNC_RULES,
-    syncEnabled: true,
-    syncIntervalMs: 0,
-  };
+async function startCloudUpdateCheck(request: Parameters<typeof setRequestUrlMock>[0]) {
+  const controller = await startPluginController(
+    createPluginWithSettings({ apiBaseUrl: "https://api.synch.run" }),
+  );
+  setRequestUrlMock(request);
+  return controller;
 }
 
 describe("SynchPluginController community plugin update check", () => {
-  beforeEach(() => {
-    resetObsidianMocks();
-  });
+  beforeEach(resetObsidianMocks);
 
   afterEach(() => {
     vi.useRealTimers();
   });
 
   it("deduplicates in-flight update checks", async () => {
-    let resolveRequest: ((value: unknown) => void) | null = null;
-    const request = vi.fn(
-      async () =>
-        await new Promise((resolve) => {
-          resolveRequest = resolve;
-        }),
-    );
-    const controller = new SynchPluginController({
-      plugin: createPluginWithSettings(createOfficialCloudSettings()),
-      refreshUi: vi.fn(),
-    });
-    await controller.initialize();
-    setRequestUrlMock(request);
+    const response = Promise.withResolvers<unknown>();
+    const request = vi.fn(() => response.promise);
+    const controller = await startCloudUpdateCheck(request);
 
     const firstCheck = controller.ensureCommunityPluginUpdateCheck();
     const secondCheck = controller.ensureCommunityPluginUpdateCheck();
@@ -71,7 +36,7 @@ describe("SynchPluginController community plugin update check", () => {
     });
     expect(request).toHaveBeenCalledTimes(1);
 
-    resolveRequest?.({
+    response.resolve({
       status: 200,
       text: '<guid isPermaLink="false">release:plugin:synch:0.0.2</guid>',
     });
@@ -90,12 +55,7 @@ describe("SynchPluginController community plugin update check", () => {
       status: 200,
       text: "<rss></rss>",
     }));
-    const controller = new SynchPluginController({
-      plugin: createPluginWithSettings(createOfficialCloudSettings()),
-      refreshUi: vi.fn(),
-    });
-    await controller.initialize();
-    setRequestUrlMock(request);
+    const controller = await startCloudUpdateCheck(request);
 
     await controller.ensureCommunityPluginUpdateCheck();
 
@@ -107,18 +67,13 @@ describe("SynchPluginController community plugin update check", () => {
   });
 
   it("refreshes plugin update checks after five minutes", async () => {
-    vi.useFakeTimers();
+    vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(0);
     const request = vi.fn(async () => ({
       status: 200,
       text: '<guid isPermaLink="false">release:plugin:synch:0.0.1</guid>',
     }));
-    const controller = new SynchPluginController({
-      plugin: createPluginWithSettings(createOfficialCloudSettings()),
-      refreshUi: vi.fn(),
-    });
-    await controller.initialize();
-    setRequestUrlMock(request);
+    const controller = await startCloudUpdateCheck(request);
 
     await controller.ensureCommunityPluginUpdateCheck();
     await controller.ensureCommunityPluginUpdateCheck();
@@ -132,37 +87,14 @@ describe("SynchPluginController community plugin update check", () => {
   });
 
   it("skips community update checks for self-hosted servers", async () => {
-    const request = vi.fn(async (input: unknown) => {
-      const url = String((input as { url?: string }).url ?? "");
-      if (url.includes("/v1/obsidian-plugin/version-check")) {
-        return {
-          status: 200,
-          json: {
-            status: "ok",
-            minVersion: "0.0.9",
-            apiMajor: 1,
-          },
-        };
-      }
-
-      throw new Error(`unexpected request ${url}`);
-    });
+    const request = vi.fn();
     setRequestUrlMock(request);
-    const controller = new SynchPluginController({
-      plugin: createPluginWithSettings({
-        apiBaseUrl: "https://custom.synch.test",
-        fileRules: DEFAULT_SYNC_FILE_RULES,
-        vaultConfigSync: DEFAULT_VAULT_CONFIG_SYNC_RULES,
-        syncEnabled: true,
-      }),
-      refreshUi: vi.fn(),
-    });
-    await controller.initialize();
-    expect(request).toHaveBeenCalledTimes(1);
-
+    const controller = await startPluginController(
+      createPluginWithSettings({ apiBaseUrl: "https://custom.synch.test" }),
+    );
     await controller.ensureCommunityPluginUpdateCheck();
 
-    expect(request).toHaveBeenCalledTimes(1);
+    expect(request).not.toHaveBeenCalled();
     expect(controller.getCommunityPluginUpdateStatus()).toEqual({
       state: "idle",
       currentVersion: "0.0.1",

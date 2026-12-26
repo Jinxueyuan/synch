@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    // Initialize constructor parameter properties before class fields, as in the plugin bundle.
+    "useDefineForClassFields": false,
+    "types": ["node", "obsidian", "bun-types/test"],
+    // Tests run in Bun; the production configuration keeps its ES2020 checks.
+    "lib": ["DOM", "ES2024"]
+  },
+  "include": ["src/**/*.ts", "test/wasm-scan.ts"],
+  "exclude": []
+}

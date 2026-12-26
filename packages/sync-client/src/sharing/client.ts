@@ -1,19 +1,30 @@
+import { requestAuthenticatedJson } from "../http/authenticated-json";
 import type {
   KeyTransferEnvelope,
   RemoteVaultKeyEnvelope,
 } from "@synch/vault-crypto";
 import {
   ApiRequestError,
-  createApiRequestError,
   stripTrailingSlash,
   type HttpClient,
-} from "../http/request";
+} from "@synch/sync-transport/http";
 
 export type SharingRole = "owner" | "admin" | "member";
+export interface SharingOrganizationPlan {
+  id: string;
+  name: string;
+  limits: {
+    syncedVaults: number;
+    storageLimitBytes: number;
+    versionHistoryRetentionDays?: number;
+  };
+}
 export interface SharingOrganizationSummary {
   id: string;
   name: string;
   role: SharingRole;
+  billingUrl?: string | null;
+  plan?: SharingOrganizationPlan;
 }
 
 /** Only the collection endpoint can establish that a server predates sharing. */
@@ -38,10 +49,7 @@ export interface SharingVault {
     status: string;
   }[];
 }
-export interface SharingOrganization {
-  id: string;
-  name: string;
-  role: SharingRole;
+export interface SharingOrganization extends SharingOrganizationSummary {
   sharing: { enabled: boolean; memberLimit: number };
   vaults: SharingVault[];
 }
@@ -94,38 +102,32 @@ export class SharingClient {
   }
   async requests(vaultId: string): Promise<VaultKeyRequest[]> {
     return (
-      await this.request<{ requests: VaultKeyRequest[] }>(this.path(vaultId))
+      await this.request<{ requests: VaultKeyRequest[] }>(requestsPath(vaultId))
     ).requests;
   }
   getRequest(vaultId: string, id: string): Promise<VaultKeyRequest> {
-    return this.request(`${this.path(vaultId)}/${encodeURIComponent(id)}`);
+    return this.request(requestPath(vaultId, id));
   }
   start(
     vaultId: string,
     id: string,
     publicKey: string,
   ): Promise<VaultKeyRequest> {
-    return this.request(this.path(vaultId), "POST", { id, publicKey });
+    return this.request(requestsPath(vaultId), "POST", { id, publicKey });
   }
   async approve(
     request: VaultKeyRequest,
     envelope: KeyTransferEnvelope,
   ): Promise<void> {
-    await this.request(
-      `${this.path(request.vaultId)}/${encodeURIComponent(request.id)}/approve`,
-      "POST",
-      { envelope },
-    );
+    const path = requestPath(request.vaultId, request.id);
+    await this.request(`${path}/approve`, "POST", { envelope });
   }
   async complete(
     request: VaultKeyRequest,
     envelope: RemoteVaultKeyEnvelope,
   ): Promise<void> {
-    await this.request(
-      `${this.path(request.vaultId)}/${encodeURIComponent(request.id)}/complete`,
-      "POST",
-      { envelope },
-    );
+    const path = requestPath(request.vaultId, request.id);
+    await this.request(`${path}/complete`, "POST", { envelope });
   }
   async changePassword(
     vaultId: string,
@@ -137,25 +139,25 @@ export class SharingClient {
       { envelope },
     );
   }
-  private path(vaultId: string) {
-    return `/v1/vaults/${encodeURIComponent(vaultId)}/key-requests`;
-  }
-  private async request<T>(
+  private request<T>(
     path: string,
     method = "GET",
     body?: unknown,
   ): Promise<T> {
-    const response = await this.http.request({
-      url: `${this.apiBaseUrl}${path}`,
+    return requestAuthenticatedJson(this.http, {
+      url: this.apiBaseUrl + path,
+      token: this.token,
+      failureMessage: () => "Sharing request failed",
       method,
-      headers: {
-        authorization: `Bearer ${this.token}`,
-        ...(body === undefined ? {} : { "content-type": "application/json" }),
-      },
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+      body,
     });
-    if (response.status < 200 || response.status >= 300)
-      throw createApiRequestError(response, "Sharing request failed");
-    return response.json as T;
   }
+}
+
+function requestsPath(vaultId: string) {
+  return `/v1/vaults/${encodeURIComponent(vaultId)}/key-requests`;
+}
+
+function requestPath(vaultId: string, id: string) {
+  return `${requestsPath(vaultId)}/${encodeURIComponent(id)}`;
 }

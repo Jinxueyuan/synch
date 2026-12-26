@@ -7,7 +7,7 @@ export * from "./subscription";
 export * from "./remote-vault";
 export * from "./file-sync";
 export type {
+  ConflictRowSettingControls,
   StorageRowSettingControls,
-  SyncDiagnosticsSettingControls,
   SyncRowSettingControls,
 } from "./shared";

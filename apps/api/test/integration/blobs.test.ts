@@ -1,14 +1,14 @@
+import { testId } from "../helpers/uuid";
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
-import { getSubscriptionPlanPolicy } from "../../src/subscription/domain/policy";
+import { getSubscriptionPlanPolicy } from "../../src/server/modules/subscription/policy";
 import {
 	apiRequest,
 	initializeCoordinatorState,
 	issueSyncToken,
 	signUpAndCreateVault,
-	uniqueId,
 } from "../helpers/api";
 
 describe("blob integration", () => {
@@ -17,9 +17,9 @@ describe("blob integration", () => {
 		const token = await issueSyncToken(
 			primary.sessionCookie,
 			primary.vaultId,
-			"blob-before-state-device",
+			testId("blob-before-state-device"),
 		);
-		const blobId = uniqueId("blob");
+		const blobId = crypto.randomUUID();
 		const payload = new TextEncoder().encode("blob before state");
 
 		const rejected = await apiRequest(
@@ -37,11 +37,11 @@ describe("blob integration", () => {
 		expect(rejected.status).toBe(409);
 	});
 
-	it("round-trips blob bytes through the vault blob endpoints", async () => {
+	it("round-trips a blob whose body matches its declared size", async () => {
 		const primary = await signUpAndCreateVault();
+		const token = await issueSyncToken(primary.sessionCookie, primary.vaultId, testId("blob-device"));
 		await initializeCoordinatorState(primary.vaultId);
-		const token = await issueSyncToken(primary.sessionCookie, primary.vaultId, "blob-device");
-		const blobId = uniqueId("blob");
+		const blobId = crypto.randomUUID();
 		const payload = new TextEncoder().encode("blob bytes from vitest");
 
 		const uploaded = await apiRequest(`/v1/vaults/${encodeURIComponent(primary.vaultId)}/blobs/${blobId}`, {
@@ -62,7 +62,7 @@ describe("blob integration", () => {
 		expect(downloaded.status).toBe(200);
 		expect(new Uint8Array(await downloaded.arrayBuffer())).toEqual(payload);
 
-		const missing = await apiRequest(`/v1/vaults/${encodeURIComponent(primary.vaultId)}/blobs/missing-blob`, {
+		const missing = await apiRequest(`/v1/vaults/${encodeURIComponent(primary.vaultId)}/blobs/${testId("missing-blob")}`, {
 			headers: {
 				authorization: `Bearer ${token.token}`,
 			},
@@ -76,8 +76,8 @@ describe("blob integration", () => {
 		await initializeCoordinatorState(primary.vaultId, {
 			storageLimitBytes,
 		});
-		const token = await issueSyncToken(primary.sessionCookie, primary.vaultId, "quota-device");
-		const firstBlobId = uniqueId("blob");
+		const token = await issueSyncToken(primary.sessionCookie, primary.vaultId, testId("quota-device"));
+		const firstBlobId = crypto.randomUUID();
 		const firstPayload = new TextEncoder().encode("1234");
 
 		const firstUpload = await apiRequest(
@@ -101,7 +101,7 @@ describe("blob integration", () => {
 			);
 		});
 
-		const secondBlobId = uniqueId("blob");
+		const secondBlobId = crypto.randomUUID();
 		const secondPayload = new TextEncoder().encode("12");
 		const rejected = await apiRequest(
 			`/v1/vaults/${encodeURIComponent(primary.vaultId)}/blobs/${secondBlobId}`,
@@ -127,31 +127,73 @@ describe("blob integration", () => {
 		expect(missing.status).toBe(404);
 	});
 
-	it("rejects uploads above the free plan file size limit", async () => {
+	it("accepts a file over 3 MB within the free plan storage quota", async () => {
 		const primary = await signUpAndCreateVault();
 		const freePolicy = getSubscriptionPlanPolicy("free");
 		await initializeCoordinatorState(primary.vaultId, freePolicy.limits);
-		const token = await issueSyncToken(primary.sessionCookie, primary.vaultId, "size-limit-device");
-		const blobId = uniqueId("blob");
-		const payload = new TextEncoder().encode("small body");
+		const token = await issueSyncToken(primary.sessionCookie, primary.vaultId, testId("size-limit-device"));
+		const blobId = crypto.randomUUID();
+		const payload = new Uint8Array(3_000_001);
 
-		const rejected = await apiRequest(`/v1/vaults/${encodeURIComponent(primary.vaultId)}/blobs/${blobId}`, {
+		const uploaded = await apiRequest(`/v1/vaults/${encodeURIComponent(primary.vaultId)}/blobs/${blobId}`, {
 			method: "PUT",
 			headers: {
 				authorization: `Bearer ${token.token}`,
-				"x-blob-size": String(freePolicy.limits.maxFileSizeBytes + 1),
+				"x-blob-size": String(payload.byteLength),
 			},
 			body: payload,
 		});
 
-		expect(rejected.status).toBe(413);
+		expect(uploaded.status).toBe(201);
+		expect((await env.SYNC_BLOBS.head(primary.vaultId + "/" + blobId))?.size).toBe(payload.byteLength);
+	});
+
+	it("rejects an oversized body without consuming the whole stream", async () => {
+		const primary = await signUpAndCreateVault();
+		const token = await issueSyncToken(primary.sessionCookie, primary.vaultId, testId("local-vault-oversize"));
+		await initializeCoordinatorState(primary.vaultId);
+		const blobId = crypto.randomUUID();
+
+		// Declares 1 byte, but streams far more. The native fixed-length stream
+		// should stop the source shortly after the declared length.
+		let bytesProduced = 0;
+		const cancel = vi.fn();
+		const oversizedBody = new ReadableStream<Uint8Array>({
+			cancel,
+			pull(controller) {
+				if (bytesProduced >= 10 * 1024 * 1024) {
+					controller.close();
+					return;
+				}
+				const chunk = new Uint8Array(64 * 1024);
+				bytesProduced += chunk.byteLength;
+				controller.enqueue(chunk);
+			},
+		});
+
+		const uploaded = await apiRequest(`/v1/vaults/${primary.vaultId}/blobs/${blobId}`, {
+			method: "PUT",
+			headers: {
+				authorization: `Bearer ${token.token}`,
+				"x-blob-size": "1",
+			},
+			body: oversizedBody,
+			// @ts-expect-error required by undici/workerd for streaming request bodies
+			duplex: "half",
+		});
+
+		expect(uploaded.status).toBe(400);
+		expect(await uploaded.json()).toMatchObject({ error: "size_mismatch" });
+		await vi.waitFor(() => expect(cancel).toHaveBeenCalledOnce());
+		expect(await env.SYNC_BLOBS.head(primary.vaultId + "/" + blobId)).toBeNull();
+		expect(bytesProduced).toBeLessThan(1024 * 1024);
 	});
 
 	it("rejects uploads whose declared size does not match R2's stored size", async () => {
 		const primary = await signUpAndCreateVault();
 		await initializeCoordinatorState(primary.vaultId);
-		const token = await issueSyncToken(primary.sessionCookie, primary.vaultId, "size-device");
-		const blobId = uniqueId("blob");
+		const token = await issueSyncToken(primary.sessionCookie, primary.vaultId, testId("size-device"));
+		const blobId = crypto.randomUUID();
 		const payload = new TextEncoder().encode("actual bytes");
 
 		const uploaded = await apiRequest(`/v1/vaults/${encodeURIComponent(primary.vaultId)}/blobs/${blobId}`, {
@@ -163,6 +205,8 @@ describe("blob integration", () => {
 			body: payload,
 		});
 		expect(uploaded.status).toBe(400);
+		expect(await uploaded.json()).toMatchObject({ error: "size_mismatch" });
+		expect(await env.SYNC_BLOBS.head(primary.vaultId + "/" + blobId)).toBeNull();
 
 		const missing = await apiRequest(`/v1/vaults/${encodeURIComponent(primary.vaultId)}/blobs/${blobId}`, {
 			headers: {
@@ -170,5 +214,15 @@ describe("blob integration", () => {
 			},
 		});
 		expect(missing.status).toBe(404);
+		// The reservation retains the declared size so the same ID can retry the complete body.
+		const complete = new TextEncoder().encode("actual bytes!");
+		const retry = await apiRequest(`/v1/vaults/${primary.vaultId}/blobs/${blobId}`, {
+			method: "PUT",
+			headers: { authorization: `Bearer ${token.token}`, "x-blob-size": String(complete.byteLength) },
+			body: complete,
+		});
+		expect(retry.status).toBe(201);
+		const stored = await env.SYNC_BLOBS.get(primary.vaultId + "/" + blobId);
+		expect(new Uint8Array(await stored!.arrayBuffer())).toEqual(complete);
 	});
 });

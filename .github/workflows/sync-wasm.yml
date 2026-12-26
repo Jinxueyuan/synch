@@ -1,0 +1,29 @@
+name: Rust workspace
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ./.github/actions/setup-js
+        with:
+          cache-scope: root-api
+      - run: pnpm install --frozen-lockfile --filter . --filter @synch/api...
+      # Finish rustup installation before rust-cache probes the toolchain concurrently.
+      - run: rustc -vV
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          cache-bin: false
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.152
+      - run: pnpm test:rust
+        env:
+          # Unoptimized async recovery tests exceed libtest's default thread stack on Linux.
+          RUST_MIN_STACK: "8388608" # 8 MiB

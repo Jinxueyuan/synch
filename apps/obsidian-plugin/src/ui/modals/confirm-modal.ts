@@ -1,4 +1,4 @@
-import { App, Modal, Setting } from "obsidian";
+import { App, ConfirmationModal } from "obsidian";
 
 import { t } from "../../i18n";
 
@@ -6,12 +6,31 @@ export async function openConfirmModal(
   app: App,
   message: string,
   confirmText: string,
+  title?: string,
   details?: string,
 ): Promise<boolean> {
-  return await new ConfirmModal(app, message, confirmText, details).openAndWait();
+  return await new ConfirmModal(app, message, confirmText, title, details).openAndWait();
 }
 
-class ConfirmModal extends Modal {
+export async function confirmDisconnectVault(app: App): Promise<boolean> {
+  return await openConfirmModal(
+    app,
+    t("vault.disconnectConfirm"),
+    t("vault.disconnect"),
+    t("vault.disconnectConfirmTitle"),
+  );
+}
+
+export async function confirmSignOut(app: App): Promise<boolean> {
+  return await openConfirmModal(
+    app,
+    t("auth.signOutConfirm"),
+    t("auth.signOut"),
+    t("auth.signOutConfirmTitle"),
+  );
+}
+
+class ConfirmModal extends ConfirmationModal {
   private confirmed = false;
   private resolver: ((confirmed: boolean) => void) | null = null;
 
@@ -19,6 +38,7 @@ class ConfirmModal extends Modal {
     app: App,
     private readonly message: string,
     private readonly confirmText: string,
+    private readonly title?: string,
     private readonly details?: string,
   ) {
     super(app);
@@ -32,7 +52,9 @@ class ConfirmModal extends Modal {
   }
 
   onOpen(): void {
-    this.contentEl.empty();
+    if (this.title) {
+      this.setTitle(this.title);
+    }
     this.contentEl.createEl("p", { text: this.message });
     if (this.details) {
       this.contentEl.createEl("p", {
@@ -40,22 +62,12 @@ class ConfirmModal extends Modal {
         cls: "synch-confirm-details",
       });
     }
-    new Setting(this.contentEl)
-      .addButton((button) =>
-        button.setButtonText(t("cancel")).onClick(() => {
-          this.close();
-        }),
-      )
-      .addButton((button) =>
-        button
-          .setButtonText(this.confirmText)
-          .setDestructive()
-          .setCta()
-          .onClick(() => {
-            this.confirmed = true;
-            this.close();
-          }),
-      );
+    this.addCancelButton(t("cancel"));
+    this.addButton((button) => {
+      button.setButtonText(this.confirmText).setDestructive().setCta().onClick(() => {
+        this.confirmed = true;
+      });
+    });
   }
 
   onClose(): void {

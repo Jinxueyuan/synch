@@ -1,11 +1,11 @@
 import type {
   UserVisibleSyncProgress,
   UserVisibleSyncState,
-} from "@synch/sync-client/engine";
+} from "@synch/sync-runtime";
 
 import { t } from "./index";
 
-export type SynchDisplaySyncState = UserVisibleSyncState | "update_required";
+export type SynchDisplaySyncState = UserVisibleSyncState | "server_paused" | "update_required";
 
 export function formatSyncStatusLabel(
   state: SynchDisplaySyncState,
@@ -28,6 +28,10 @@ export function formatSyncStatusLabel(
   }
   if (state === "update_required") {
     return t("plugin.updateRequiredStatus");
+  }
+
+  if (state === "server_paused") {
+    return t("sync.state.server_paused");
   }
 
   if (state === "paused") {

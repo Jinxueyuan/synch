@@ -1,0 +1,10 @@
+# The standalone Cloudflare template installs this directory on its own.
+allowBuilds:
+  esbuild: true
+  msw: false
+  sharp: true
+  workerd: true
+
+# In the monorepo the root install owns apps/api/node_modules. Running an
+# API script must not replace those links with a second standalone install.
+verifyDepsBeforeRun: false

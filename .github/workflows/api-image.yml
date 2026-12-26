@@ -1,0 +1,81 @@
+name: Publish API image
+
+on:
+  workflow_call:
+    inputs:
+      revision:
+        required: true
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: publish-api-image
+  # Serialize tag updates across deployments and retries.
+  queue: max
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'hjinco/synch' && github.ref == 'refs/heads/main' && github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+
+    env:
+      IMAGE_REVISION: ${{ inputs.revision }}
+      IMAGE: ghcr.io/hjinco/synch-api
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.revision }}
+          fetch-depth: 0
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version-file: .bun-version
+
+      - uses: docker/setup-qemu-action@v4
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Read release version and existing commit image
+        id: release
+        run: bun --no-env-file .github/scripts/promote-api-image-release.mjs prepare
+
+      - name: Build and publish commit image
+        if: steps.release.outputs.digest == ''
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: apps/api/Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ env.IMAGE }}:sha-${{ inputs.revision }}
+          annotations: |
+            index:org.opencontainers.image.revision=${{ inputs.revision }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/hjinco/synch
+            org.opencontainers.image.revision=${{ inputs.revision }}
+            org.opencontainers.image.description=Self-hosted Synch API
+          cache-from: |
+            type=gha,scope=api-image
+            type=gha,scope=api-ci-amd64
+            type=gha,scope=api-ci-arm64
+          # Native CI already exports the intermediate layers for both platforms.
+          cache-to: type=gha,mode=min,scope=api-image
+
+      - name: Publish version tags and advance Docker latest and Cloudflare api-latest
+        run: bun --no-env-file .github/scripts/promote-api-image-release.mjs publish
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          IMAGE_DIGEST: ${{ steps.release.outputs.digest || steps.build.outputs.digest }}

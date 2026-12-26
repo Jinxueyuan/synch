@@ -1,17 +1,54 @@
-import { App, Modal, Notice, Setting } from "obsidian";
+import type { SyncDiagnosticRecord } from "@synch/sync-runtime/diagnostics";
+import { App, ConfirmationModal, Notice, setIcon } from "obsidian";
 
 import { t } from "../../i18n";
+import { copyToClipboard } from "../clipboard";
+import {
+  buildExportFilename,
+  buildExportText,
+  countBufferedRecords,
+  downloadTextFile,
+  filterSyncLogRecords,
+  formatLogTimestamp,
+  formatRecordDetailsSummary,
+  type SyncLogFilter,
+} from "./sync-logs-helpers";
 import type { SynchSyncLogs } from "../contracts";
 
-export class SyncLogsModal extends Modal {
+const AUTO_SCROLL_THRESHOLD_PX = 24;
+
+const FILTER_OPTIONS: readonly { id: SyncLogFilter; label: () => string }[] = [
+  { id: "all", label: () => t("diagnostics.filterAll") },
+  { id: "errors", label: () => t("diagnostics.filterErrors") },
+  { id: "warnings", label: () => t("diagnostics.filterWarnings") },
+  { id: "files", label: () => t("diagnostics.filterFiles") },
+];
+
+export class SyncLogsModal extends ConfirmationModal {
   private unsubscribe: (() => void) | null = null;
-  private textArea: HTMLTextAreaElement | null = null;
+  private refreshTimer?: number;
+
+  private displayedSnapshot: SynchSyncLogs = { count: 0, text: "", records: [] };
+  private filter: SyncLogFilter = "all";
+  private query = "";
+  private paused = false;
+  private autoPaused = false;
+  private bufferedCount = 0;
+
+  private pauseButtonEl: HTMLButtonElement | null = null;
+  private pauseButtonIconEl: HTMLElement | null = null;
+  private pauseButtonLabelEl: HTMLElement | null = null;
+  private countEl: HTMLElement | null = null;
+  private pausedBannerEl: HTMLElement | null = null;
+  private pausedBannerTextEl: HTMLElement | null = null;
+  private listEl: HTMLElement | null = null;
+  private renderedRecords: SyncDiagnosticRecord[] = [];
 
   constructor(
     app: App,
     private readonly options: {
       getSyncLogs: () => SynchSyncLogs;
-      clearSyncLogs: () => void;
+      clearSyncLogs: () => void | Promise<void>;
       subscribeSyncLogs: (listener: () => void) => () => void;
     },
   ) {
@@ -19,99 +56,416 @@ export class SyncLogsModal extends Modal {
   }
 
   onOpen(): void {
+    this.setTitle(t("diagnostics.title"));
+    this.modalEl.addClass("synch-logs-modal");
+    this.displayedSnapshot = this.options.getSyncLogs();
+    this.bufferedCount = 0;
     this.render();
+    this.scrollToLatest();
+
     this.unsubscribe = this.options.subscribeSyncLogs(() => {
-      this.refresh();
+      this.refreshTimer ??= window.setTimeout(() => {
+        this.refreshTimer = undefined;
+        this.refresh();
+      }, 50);
     });
   }
 
   onClose(): void {
     this.unsubscribe?.();
     this.unsubscribe = null;
-    this.textArea = null;
+    window.clearTimeout(this.refreshTimer);
+    this.refreshTimer = undefined;
+    this.resetElementRefs();
     this.contentEl.empty();
+  }
+
+  private resetElementRefs(): void {
+    this.pauseButtonEl = null;
+    this.pauseButtonIconEl = null;
+    this.pauseButtonLabelEl = null;
+    this.countEl = null;
+    this.pausedBannerEl = null;
+    this.pausedBannerTextEl = null;
+    this.listEl = null;
+    this.renderedRecords = [];
+  }
+
+  private isFilterActive(): boolean {
+    return this.filter !== "all" || this.query.trim().length > 0;
+  }
+
+  private getFilteredRecords(): SyncDiagnosticRecord[] {
+    return filterSyncLogRecords(this.displayedSnapshot.records, this.filter, this.query);
   }
 
   private render(): void {
     const { contentEl } = this;
     contentEl.empty();
-    this.textArea = null;
-    new Setting(contentEl).setName(t("diagnostics.title")).setHeading();
+    this.resetElementRefs();
 
-    const snapshot = this.options.getSyncLogs();
-    let textArea: HTMLTextAreaElement | null = null;
-    if (snapshot.count === 0) {
+    if (this.displayedSnapshot.count === 0) {
       contentEl.createEl("p", {
         cls: "synch-diagnostics-empty",
         text: t("diagnostics.empty"),
       });
-    } else {
-      const logSetting = new Setting(contentEl);
-      logSetting.settingEl.addClass("synch-diagnostics-log-setting");
-      logSetting.addTextArea((component) => {
-        component.setValue(snapshot.text);
-        component.inputEl.readOnly = true;
-        component.inputEl.rows = 20;
-        component.inputEl.classList.add("synch-diagnostics-textarea");
-        textArea = component.inputEl;
-        this.textArea = component.inputEl;
-      });
+      this.renderActions(false);
+      return;
     }
 
-    const actions = new Setting(contentEl);
-    actions.settingEl.addClass("synch-diagnostics-actions");
-    if (textArea) {
-      const currentTextArea = textArea;
-      actions.addButton((button) =>
-        button.setButtonText(t("diagnostics.clear")).onClick(() => {
-          this.options.clearSyncLogs();
-          new Notice(t("diagnostics.cleared"));
+    this.renderToolbar(contentEl);
+    this.renderPausedBanner(contentEl);
+
+    const listEl = contentEl.createDiv({ cls: "synch-logs-list" });
+    listEl.setAttribute("role", "log");
+    listEl.setAttribute("aria-live", "off");
+    listEl.addEventListener("scroll", () => {
+      this.handleListScroll();
+    });
+    this.listEl = listEl;
+
+    this.renderLogRows();
+    this.updatePausedControls();
+    this.renderActions(true);
+  }
+
+  private renderToolbar(container: HTMLElement): void {
+    const toolbarEl = container.createDiv({ cls: "synch-logs-toolbar" });
+
+    // Search input
+    const searchWrap = toolbarEl.createDiv({ cls: "synch-logs-search" });
+    const searchIcon = searchWrap.createSpan({ cls: "synch-logs-search-icon" });
+    searchIcon.setAttribute("aria-hidden", "true");
+    setIcon(searchIcon, "search");
+
+    const searchInput = searchWrap.createEl("input", {
+      cls: "synch-logs-search-input",
+      attr: {
+        type: "text",
+        placeholder: t("diagnostics.searchPlaceholder"),
+        "aria-label": t("diagnostics.searchLabel"),
+      },
+    });
+    searchInput.value = this.query;
+
+    const clearSearchButton = searchWrap.createEl("button", {
+      cls: "synch-logs-search-clear",
+      attr: {
+        type: "button",
+        "aria-label": t("diagnostics.clearSearch"),
+      },
+    });
+    setIcon(clearSearchButton, "x");
+    clearSearchButton.toggleClass("is-hidden", !this.query);
+    const updateSearch = () => {
+      this.query = searchInput.value;
+      clearSearchButton.toggleClass("is-hidden", !this.query);
+      this.renderLogRows();
+    };
+    searchInput.addEventListener("input", updateSearch);
+    clearSearchButton.addEventListener("click", () => {
+      searchInput.value = "";
+      searchInput.focus();
+      updateSearch();
+    });
+
+    // Segmented filter buttons
+    const filterGroup = toolbarEl.createDiv({
+      cls: "synch-logs-filters",
+      attr: { role: "group", "aria-label": t("diagnostics.searchLabel") },
+    });
+    const filterButtons = new Map<SyncLogFilter, HTMLButtonElement>();
+    const updateFilterButtons = () => {
+      for (const [id, button] of filterButtons) {
+        const active = id === this.filter;
+        button.toggleClass("is-active", active);
+        button.setAttribute("aria-pressed", String(active));
+      }
+    };
+    for (const option of FILTER_OPTIONS) {
+      const button = filterGroup.createEl("button", {
+        cls: "synch-logs-filter-btn",
+        text: option.label(),
+        attr: { type: "button" },
+      });
+      filterButtons.set(option.id, button);
+      button.addEventListener("click", () => {
+        if (this.filter === option.id) {
+          return;
+        }
+        this.filter = option.id;
+        updateFilterButtons();
+        this.renderLogRows();
+      });
+    }
+    updateFilterButtons();
+
+    // Pause / Resume + Match count
+    const rightGroup = toolbarEl.createDiv({ cls: "synch-logs-toolbar-right" });
+    const pauseButton = rightGroup.createEl("button", {
+      cls: "synch-logs-pause-btn",
+      attr: { type: "button" },
+    });
+    const pauseIcon = pauseButton.createSpan({ cls: "synch-logs-pause-icon" });
+    pauseIcon.setAttribute("aria-hidden", "true");
+    const pauseLabel = pauseButton.createSpan({ cls: "synch-logs-pause-label" });
+    pauseButton.addEventListener("click", () => {
+      if (this.paused) {
+        this.resumeLiveUpdates();
+      } else {
+        this.paused = true;
+        this.autoPaused = false;
+        this.updatePausedControls();
+      }
+    });
+    this.pauseButtonEl = pauseButton;
+    this.pauseButtonIconEl = pauseIcon;
+    this.pauseButtonLabelEl = pauseLabel;
+
+    this.countEl = rightGroup.createSpan({ cls: "synch-logs-count" });
+  }
+
+  private renderPausedBanner(container: HTMLElement): void {
+    const bannerEl = container.createDiv({ cls: "synch-logs-paused-banner" });
+    const messageWrap = bannerEl.createDiv({ cls: "synch-logs-paused-message" });
+    const dotEl = messageWrap.createSpan({ cls: "synch-logs-paused-dot" });
+    dotEl.setAttribute("aria-hidden", "true");
+    this.pausedBannerTextEl = messageWrap.createSpan();
+
+    const jumpButton = bannerEl.createEl("button", {
+      cls: "synch-logs-jump-btn",
+      text: t("diagnostics.jumpToLatest"),
+      attr: { type: "button" },
+    });
+    jumpButton.addEventListener("click", () => {
+      this.resumeLiveUpdates();
+    });
+
+    this.pausedBannerEl = bannerEl;
+  }
+
+  private renderLogRows(): void {
+    const listEl = this.listEl;
+    if (!listEl) {
+      return;
+    }
+
+    const filtered = this.getFilteredRecords();
+    const total = this.displayedSnapshot.count;
+    this.updateMatchCount(filtered.length, total);
+
+    // Snapshots share record objects. Live updates expire a prefix and append a suffix.
+    const previous = this.renderedRecords;
+    this.renderedRecords = filtered;
+    const first = filtered[0];
+    const start = first ? previous.indexOf(first) : -1;
+    const retained = previous.length - start;
+    if (
+      start >= 0 && retained <= filtered.length &&
+      previous.every((record, index) => index < start || record === filtered[index - start])
+    ) {
+      for (let i = 0; i < start; i++) listEl.firstElementChild?.remove();
+      for (const record of filtered.slice(retained)) this.renderLogRow(listEl, record);
+      return;
+    }
+
+    listEl.empty();
+    if (filtered.length === 0) {
+      listEl.createEl("p", {
+        cls: "synch-logs-no-matches",
+        text: t("diagnostics.noMatches"),
+      });
+      return;
+    }
+
+    for (const record of filtered) {
+      this.renderLogRow(listEl, record);
+    }
+  }
+
+  private renderLogRow(container: HTMLElement, record: SyncDiagnosticRecord): void {
+    const rowEl = container.createDiv({ cls: "synch-log-row" });
+
+    const timeEl = rowEl.createSpan({
+      cls: "synch-log-time",
+      text: formatLogTimestamp(record.timestamp),
+    });
+    timeEl.setAttribute("title", record.timestamp);
+
+    rowEl.createSpan({
+      cls: `synch-log-badge synch-log-badge-${record.level}`,
+      text: record.level.toUpperCase(),
+    });
+
+    const bodyEl = rowEl.createDiv({ cls: "synch-log-body" });
+    bodyEl.createSpan({ cls: "synch-log-event", text: record.event });
+
+    const summary = formatRecordDetailsSummary(record);
+    if (summary.path) {
+      bodyEl.createSpan({ cls: "synch-log-sep", text: " — " });
+      bodyEl.createSpan({ cls: "synch-log-path", text: summary.path });
+    }
+    if (summary.detailsText) {
+      bodyEl.createSpan({
+        cls: "synch-log-details",
+        text: summary.path ? ` (${summary.detailsText})` : ` — ${summary.detailsText}`,
+      });
+    }
+  }
+
+  private renderActions(hasLogs: boolean): void {
+    this.buttonContainerEl.empty();
+    if (hasLogs) {
+      this.addButton((button) => {
+        button.setSecondary();
+        button.buttonEl.addClass("synch-logs-clear-btn");
+        return button.setButtonText(t("diagnostics.clear")).onClick(async () => {
+          try {
+            await this.options.clearSyncLogs();
+            new Notice(t("diagnostics.cleared"));
+          } catch {
+            new Notice(t("diagnostics.clearFailed"));
+          }
+          return true;
+        });
+      });
+
+      this.addButton((button) =>
+        button.setButtonText(t("diagnostics.export")).onClick(() => {
+          const isFiltered = this.isFilterActive();
+          const exportText = buildExportText(
+            this.displayedSnapshot,
+            this.getFilteredRecords(),
+            isFiltered,
+          );
+          const ok = downloadTextFile(
+            buildExportFilename(),
+            exportText,
+            this.contentEl.ownerDocument,
+          );
+          new Notice(ok ? t("diagnostics.exported") : t("diagnostics.exportFailed"));
+          return true;
         }),
       );
-      actions.addButton((button) =>
+
+      this.addButton((button) =>
         button
           .setButtonText(t("diagnostics.copy"))
           .setCta()
           .onClick(async () => {
-            await this.copyLogs(
-              this.options.getSyncLogs().text,
-              currentTextArea,
-            );
+            await copyToClipboard(this.options.getSyncLogs().text, {
+              copied: t("diagnostics.copied"),
+              copyFailed: t("diagnostics.copyFailed"),
+            });
+            return true;
           }),
       );
     }
-    actions.addButton((button) =>
-      button.setButtonText(t("close")).onClick(() => {
-        this.close();
-      }),
+
+    this.addCancelButton(t("close"));
+  }
+
+  private updateMatchCount(shown: number, total: number): void {
+    if (!this.countEl) {
+      return;
+    }
+    this.countEl.setText(
+      this.isFilterActive()
+        ? t("diagnostics.matchCount", { shown, total })
+        : t("diagnostics.totalCount", { count: total }),
     );
   }
 
-  private refresh(): void {
-    const snapshot = this.options.getSyncLogs();
-    if (snapshot.count > 0 && this.textArea) {
-      this.textArea.value = snapshot.text;
-      return;
+  private updatePausedControls(): void {
+    if (this.pauseButtonEl && this.pauseButtonIconEl && this.pauseButtonLabelEl) {
+      setIcon(this.pauseButtonIconEl, this.paused ? "play" : "pause");
+      this.pauseButtonLabelEl.setText(
+        this.paused ? t("diagnostics.resume") : t("diagnostics.pause"),
+      );
+      this.pauseButtonEl.setAttribute("aria-pressed", String(this.paused));
+      this.pauseButtonEl.toggleClass("is-paused", this.paused);
     }
-    this.render();
+
+    if (this.pausedBannerEl && this.pausedBannerTextEl) {
+      this.pausedBannerEl.toggleClass("is-hidden", !this.paused);
+      if (this.paused) {
+        this.pausedBannerTextEl.setText(
+          this.bufferedCount > 0
+            ? t("diagnostics.pausedBuffered", { count: this.bufferedCount })
+            : t("diagnostics.pausedBanner"),
+        );
+      }
+    }
   }
 
-  private async copyLogs(
-    text: string,
-    textArea: HTMLTextAreaElement,
-  ): Promise<void> {
-    try {
-      if (typeof navigator !== "undefined" && navigator.clipboard?.writeText) {
-        await navigator.clipboard.writeText(text);
-        new Notice(t("diagnostics.copied"));
-        return;
+  private isScrolledToLatest(): boolean {
+    const listEl = this.listEl;
+    if (!listEl) {
+      return true;
+    }
+    const scrollHeight = listEl.scrollHeight ?? 0;
+    const clientHeight = listEl.clientHeight ?? 0;
+    const scrollTop = listEl.scrollTop ?? 0;
+    if (scrollHeight <= clientHeight) {
+      return true;
+    }
+    return scrollHeight - scrollTop - clientHeight <= AUTO_SCROLL_THRESHOLD_PX;
+  }
+
+  private scrollToLatest(): void {
+    const listEl = this.listEl;
+    if (!listEl) {
+      return;
+    }
+    const scrollHeight = listEl.scrollHeight ?? 0;
+    const clientHeight = listEl.clientHeight ?? 0;
+    listEl.scrollTop = Math.max(0, scrollHeight - clientHeight);
+  }
+
+  private handleListScroll(): void {
+    if (!this.isScrolledToLatest()) {
+      if (!this.paused) {
+        this.paused = true;
+        this.autoPaused = true;
+        this.updatePausedControls();
       }
-    } catch {
-      // Fall through to selecting the text for manual copying.
+      return;
     }
 
-    textArea.focus();
-    textArea.select();
-    new Notice(t("diagnostics.copyFailed"));
+    if (this.paused && this.autoPaused) {
+      this.resumeLiveUpdates();
+    }
+  }
+
+  private resumeLiveUpdates(): void {
+    this.paused = false;
+    this.autoPaused = false;
+    this.updatePausedControls();
+    this.refresh();
+  }
+
+  private refresh(): void {
+    const latest = this.options.getSyncLogs();
+    if (this.paused && this.listEl && latest.count > 0) {
+      this.bufferedCount = countBufferedRecords(
+        this.displayedSnapshot.records,
+        latest.records,
+      );
+      this.updatePausedControls();
+      return;
+    }
+
+    this.displayedSnapshot = latest;
+    this.bufferedCount = 0;
+    if (latest.count === 0) {
+      this.paused = false;
+      this.autoPaused = false;
+    }
+    if (!this.listEl || latest.count === 0) {
+      this.render();
+    } else {
+      this.renderLogRows();
+    }
+    this.scrollToLatest();
   }
 }

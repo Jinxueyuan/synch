@@ -2,21 +2,15 @@ export type RefreshSettings = () => void;
 
 export interface SyncRowSettingControls {
   refreshSyncStatus(): void;
-  refreshFileSizeBlockedWarning(): void;
+  refreshBlockedFileWarning(): void;
+  dispose(): void;
 }
 
 export interface StorageRowSettingControls {
   refreshStorageStatus(): void;
+  dispose(): void;
 }
 
-export interface SyncDiagnosticsSettingControls {
-  refreshSyncLogs(): void;
-}
-
-export interface FileSizeBlockedWarningControls {
-  refreshFileSizeBlockedWarning(): void;
-}
-
-export interface ProgressBarControl {
-  setValue(value: number): ProgressBarControl;
+export interface ConflictRowSettingControls {
+  refreshConflictCount(): void;
 }

@@ -1,12 +1,19 @@
+import { useState } from "react";
+import type { Translator } from "../src/lib/i18n";
 import type { Meta, StoryObj } from "@storybook/react-vite";
 import { expect, userEvent, within } from "storybook/test";
 import { VaultsPage } from "../src/pages/vaults";
 import { english, json, loading, failure, organization, vaults } from "./mocks";
 
+function VaultsPreview({ t }: { t: Translator<"vaults"> }) {
+  const [id, setId] = useState(organization.id);
+  return <VaultsPage key={id} t={t} locale="en" organizationId={id} openOrganization={setId} />;
+}
+
 const meta = {
   title: "Pages/Vaults",
   loaders: [english("vaults")],
-  render: (_, { loaded }) => <VaultsPage t={loaded.t} locale="en" />,
+  render: (_, { loaded }) => <VaultsPreview t={loaded.t} />,
 } satisfies Meta;
 export default meta;
 type Story = StoryObj<typeof meta>;
@@ -19,6 +26,7 @@ export const Empty: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await canvas.findByRole("heading", { name: "Start syncing your Obsidian vault" });
+    await expect(canvas.getByRole("button", { name: "Create vault" })).toBeVisible();
     await expect(canvas.getByRole("link", { name: "Get Synch for Obsidian" })).toBeVisible();
     await expect(canvas.getByText(/sign in with alex@example.com/)).toBeVisible();
     await expect(canvas.queryByRole("region", { name: "Design studio" })).not.toBeInTheDocument();
@@ -43,7 +51,6 @@ export const DeletionStates: Story = {
             {
               ...vaults[1],
               deletionStatus: "failed",
-              deletionError: "Deletion could not finish. Please try again.",
             },
           ],
         }),
@@ -63,7 +70,7 @@ export const DeleteDialog: Story = {
     const canvas = within(canvasElement);
     await canvas.findByText("Personal notes");
     await userEvent.click(canvas.getByLabelText("Actions for Personal notes"));
-    await userEvent.click(canvas.getByRole("button", { name: "Delete" }));
+    await userEvent.click(await within(document.body).findByRole("menuitem", { name: "Delete" }));
   },
 };
 
@@ -95,10 +102,13 @@ export const MultipleOrganizations: Story = {
   },
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
+    await canvas.findByText("Personal notes");
+    await userEvent.click(canvas.getByLabelText("Account menu for Alex Morgan"));
+    await userEvent.click(await within(document.body).findByRole("menuitemradio", { name: "Product team" }));
     await canvas.findByText("Team notes");
-    await expect(canvas.getByText("Personal notes")).toBeVisible();
+    await expect(canvas.queryByText("Personal notes")).not.toBeInTheDocument();
     await expect(canvas.queryByRole("combobox")).not.toBeInTheDocument();
-    await expect(canvas.getAllByRole("button", { name: "Create vault" })).toHaveLength(3);
+    await expect(canvas.getAllByRole("button", { name: "Create vault" })).toHaveLength(1);
   },
 };
 export const MultipleOrganizationsMobile: Story = {
@@ -110,8 +120,8 @@ export const AccountMenu: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await canvas.findByText("Personal notes");
-    await userEvent.click(canvas.getByLabelText("Alex Morgan"));
-    await expect(canvas.getByText("alex@example.com")).toBeVisible();
-    await expect(canvas.getByRole("button", { name: "Sign out" })).toBeVisible();
+    await userEvent.click(canvas.getByLabelText("Account menu for Alex Morgan"));
+    await expect(await within(document.body).findByText("alex@example.com")).toBeVisible();
+    await expect(within(document.body).getByRole("menuitem", { name: "Sign out" })).toBeVisible();
   },
 };

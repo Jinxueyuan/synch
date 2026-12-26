@@ -1,11 +1,16 @@
+import { testId } from "../helpers/uuid";
+import { clientOperation, mutation, plus, startTransfer } from "../helpers/cloudflare-sharing";
 import {
 	SYNC_WEBSOCKET_PROTOCOL,
 	SYNC_WEBSOCKET_AUTH_PROTOCOL_PREFIX,
-} from "../../src/sync-access/application";
+} from "../../src/server/modules/sync";
 import { env } from "cloudflare:workers";
+import { eq } from "drizzle-orm";
+import { createDb } from "../../src/deploy/runtimes/cloudflare/app-db";
+import { invitation, member, sharingRefresh, vault, vaultKeyRequest, vaultMembership } from "../../src/server/db/d1";
 import { runInDurableObject } from "cloudflare:test";
 import { describe, expect, it, vi } from "vitest";
-import { createQueueConsumer } from "../../src/runtime";
+import { createQueueConsumer } from "../../src/deploy/targets/cloudflare-managed/queue";
 import {
 	apiRequest,
 	jsonRequest,
@@ -15,46 +20,236 @@ import {
 	issueSyncToken,
 } from "../helpers/api";
 
-async function plus(organizationId: string) {
-	await env.DB.prepare(
-		"INSERT INTO polar_subscription (id, product_id, organization_id, polar_customer_id, polar_subscription_id, status, period_end) VALUES (?, 'test-plus-monthly', ?, ?, ?, 'active', ?)",
-	)
-		.bind(
-			crypto.randomUUID(),
-			organizationId,
-			crypto.randomUUID(),
-			crypto.randomUUID(),
-			Date.now() + 86400000,
-		)
-		.run();
-}
-async function receiverKey() {
-	const key = await crypto.subtle.generateKey(
-		{
-			name: "RSA-OAEP",
-			hash: "SHA-256",
-			modulusLength: 3072,
-			publicExponent: new Uint8Array([1, 0, 1]),
-		},
-		true,
-		["encrypt", "decrypt"],
-	);
-	if (!("publicKey" in key)) throw new Error("invalid key pair");
-	return btoa(
-		String.fromCharCode(
-			...new Uint8Array(
-				(await crypto.subtle.exportKey("spki", key.publicKey)) as ArrayBuffer,
-			),
-		),
-	);
-}
-const mutation = (cookie: string, body?: unknown, method = "POST") => ({
-	method,
-	headers: { cookie, "content-type": "application/json" },
-	...(body === undefined ? {} : { body: JSON.stringify(body) }),
-});
-
 describe("Plus organization sharing on Cloudflare", () => {
+	it("lists visible members and invitations without draining pending sharing refreshes", async () => {
+		const owner = await signUpAndCreateVault();
+		const account = await signUpAccount({ name: "Organization member" });
+		const path = `/v1/organizations/${owner.organizationId}`;
+		const list = (name: "members" | "invitations", cookie: string) =>
+			jsonRequest(`${path}/${name}`, { headers: { cookie } });
+		for (const name of ["members", "invitations"] as const) {
+			expect((await list(name, account.sessionCookie)).response.status).toBe(403);
+		}
+
+		const db = createDb(env.DB);
+		const createdAt = new Date();
+		await db.insert(member).values({
+			id: crypto.randomUUID(), organizationId: owner.organizationId,
+			userId: account.userId, role: "member", createdAt,
+		});
+		const expired = {
+			id: crypto.randomUUID(), organizationId: owner.organizationId, email: "expired@example.com",
+			inviterId: owner.userId, role: "member", status: "pending", createdAt, expiresAt: new Date(0),
+		};
+		await db.insert(invitation).values(expired);
+		const task = { vaultId: owner.vaultId, revision: crypto.randomUUID(), createdAt: Date.now() };
+		await db.insert(sharingRefresh).values(task);
+
+		expect((await list("members", account.sessionCookie)).json).toEqual({
+			members: [{ id: account.userId, name: "Organization member", email: account.email, role: "member" }],
+		});
+		expect((await list("invitations", account.sessionCookie)).json).toEqual({ invitations: [] });
+		const members = await list("members", owner.sessionCookie);
+		expect(members.json).toEqual({ members: expect.arrayContaining([
+			expect.objectContaining({ id: owner.userId, role: "owner" }),
+			expect.objectContaining({ id: account.userId, role: "member" }),
+		]) });
+		expect((await list("invitations", owner.sessionCookie)).json).toEqual({
+			invitations: [{ ...expired, createdAt: createdAt.toISOString(), expiresAt: expired.expiresAt.toISOString() }],
+		});
+		expect(await db.select().from(sharingRefresh).where(eq(sharingRefresh.vaultId, owner.vaultId))).toEqual([task]);
+	});
+
+	it("loads organization details without draining sharing refreshes, pruning expired requests, or scaling queries with vault count", async () => {
+		const owner = await signUpAndCreateVault();
+		const otherOwner = await signUpAndCreateVault();
+		const account = await signUpAccount({ name: "Standard member" });
+		const path = `/v1/organizations/${owner.organizationId}`;
+
+		expect((await jsonRequest(path, { headers: { cookie: account.sessionCookie } })).response.status).toBe(403);
+
+		const db = createDb(env.DB);
+		const createdAt = new Date();
+		await db.insert(member).values({
+			id: crypto.randomUUID(),
+			organizationId: owner.organizationId,
+			userId: account.userId,
+			role: "member",
+			createdAt,
+		});
+		const extraVaultId = crypto.randomUUID();
+		await db.insert(vault).values({
+			id: extraVaultId,
+			organizationId: owner.organizationId,
+			name: "Second vault",
+			activeKeyVersion: 1,
+		});
+		await db.insert(vaultMembership).values([
+			{ vaultId: extraVaultId, userId: owner.userId, isCreator: true, status: "active" },
+			{ vaultId: owner.vaultId, userId: account.userId, isCreator: false, status: "revoked", revokedAt: createdAt },
+		]);
+
+		const tasks = [
+			{ vaultId: owner.vaultId, revision: crypto.randomUUID(), createdAt: Date.now() },
+			{ vaultId: otherOwner.vaultId, revision: crypto.randomUUID(), createdAt: Date.now() + 1 },
+		];
+		await db.insert(sharingRefresh).values(tasks);
+
+		const expiredRequestId = crypto.randomUUID();
+		await db.insert(vaultKeyRequest).values({
+			id: expiredRequestId,
+			vaultId: owner.vaultId,
+			userId: account.userId,
+			purpose: "enrollment",
+			accessVersion: 1,
+			publicKey: "test-public-key",
+			status: "pending",
+			expiresAt: 1,
+			createdAt: 0,
+		});
+
+		const prepareSpy = vi.spyOn(env.DB, "prepare");
+		const ownerResponse = await jsonRequest<{
+			role: string;
+			vaults: { id: string; personal: boolean; status: string; members: { userId: string; status: string }[] }[];
+		}>(path, { headers: { cookie: owner.sessionCookie } });
+		const ownerQueriesWith2Vaults = prepareSpy.mock.calls.length;
+		expect(ownerResponse.response.status).toBe(200);
+		expect(ownerResponse.json!.role).toBe("owner");
+		expect(ownerResponse.json!.vaults).toHaveLength(2);
+		expect(ownerResponse.json!.vaults).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({
+					id: owner.vaultId,
+					personal: true,
+					status: "active",
+					members: expect.arrayContaining([
+						expect.objectContaining({ userId: owner.userId, status: "active" }),
+						expect.objectContaining({ userId: account.userId, status: "pending_key" }),
+					]),
+				}),
+				expect.objectContaining({
+					id: extraVaultId,
+					personal: true,
+					status: "active",
+					members: expect.arrayContaining([
+						expect.objectContaining({ userId: owner.userId, status: "active" }),
+						expect.objectContaining({ userId: account.userId, status: "pending_key" }),
+					]),
+				}),
+			]),
+		);
+
+		prepareSpy.mockClear();
+		const memberResponse = await jsonRequest<{
+			role: string;
+			members: { id: string }[];
+			invitations: unknown[];
+			vaults: { id: string; personal: boolean; status: string; members: unknown[] }[];
+		}>(path, { headers: { cookie: account.sessionCookie } });
+		const memberQueriesWith2Vaults = prepareSpy.mock.calls.length;
+		expect(memberResponse.response.status).toBe(200);
+		expect(memberResponse.json!.role).toBe("member");
+		expect(memberResponse.json!.members).toEqual([expect.objectContaining({ id: account.userId })]);
+		expect(memberResponse.json!.invitations).toEqual([]);
+		expect(memberResponse.json!.vaults).toEqual(
+			expect.arrayContaining([
+				expect.objectContaining({ id: owner.vaultId, personal: false, status: "pending_key", members: [] }),
+				expect.objectContaining({ id: extraVaultId, personal: false, status: "pending_key", members: [] }),
+			]),
+		);
+
+		// Adding more vaults must not increase D1 query count.
+		for (let i = 0; i < 4; i++) {
+			const vid = crypto.randomUUID();
+			await db.insert(vault).values({
+				id: vid,
+				organizationId: owner.organizationId,
+				name: `Extra vault ${i}`,
+				activeKeyVersion: 1,
+			});
+			await db.insert(vaultMembership).values({
+				vaultId: vid,
+				userId: owner.userId,
+				isCreator: true,
+				status: "active",
+			});
+		}
+		prepareSpy.mockClear();
+		const ownerWith6Vaults = await jsonRequest<{ vaults: unknown[] }>(path, { headers: { cookie: owner.sessionCookie } });
+		expect(ownerWith6Vaults.response.status).toBe(200);
+		expect(ownerWith6Vaults.json!.vaults).toHaveLength(6);
+		expect(prepareSpy.mock.calls.length).toBe(ownerQueriesWith2Vaults);
+
+		prepareSpy.mockClear();
+		const memberWith6Vaults = await jsonRequest<{ vaults: unknown[] }>(path, { headers: { cookie: account.sessionCookie } });
+		expect(memberWith6Vaults.response.status).toBe(200);
+		expect(memberWith6Vaults.json!.vaults).toHaveLength(6);
+		expect(prepareSpy.mock.calls.length).toBe(memberQueriesWith2Vaults);
+		prepareSpy.mockRestore();
+
+		// Neither queued sharing_refresh rows nor expired key requests were touched by reads.
+		expect(await db.select().from(sharingRefresh).where(eq(sharingRefresh.vaultId, owner.vaultId))).toEqual([tasks[0]]);
+		expect(await db.select().from(sharingRefresh).where(eq(sharingRefresh.vaultId, otherOwner.vaultId))).toEqual([tasks[1]]);
+		const [keyReq] = await db.select().from(vaultKeyRequest).where(eq(vaultKeyRequest.id, expiredRequestId));
+		expect(keyReq?.status).toBe("pending");
+	});
+
+	it("scopes interactive sharing endpoints so another organization's pending refresh rows stay untouched", async () => {
+		const orgA = await signUpAndCreateVault();
+		const orgB = await signUpAndCreateVault();
+		const memberA = await signUpAccount();
+		await plus(orgA.organizationId);
+		await env.DB.prepare("UPDATE user SET email_verified=1 WHERE id=?").bind(memberA.userId).run();
+
+		const db = createDb(env.DB);
+		const orgBTask = { vaultId: orgB.vaultId, revision: crypto.randomUUID(), createdAt: 1 };
+		await db.insert(sharingRefresh).values(orgBTask);
+
+		// GET /v1/organizations/:orgId does not flush refreshes
+		expect((await jsonRequest(`/v1/organizations/${orgA.organizationId}`, {
+			headers: { cookie: orgA.sessionCookie },
+		})).response.status).toBe(200);
+		expect(await db.select().from(sharingRefresh).where(eq(sharingRefresh.vaultId, orgB.vaultId))).toEqual([orgBTask]);
+
+		// POST /v1/invitations/:id/accept flushes only Org A
+		const invite = await jsonRequest<{ id: string }>(`/v1/organizations/${orgA.organizationId}/invitations`, mutation(orgA.sessionCookie, {
+			email: memberA.email, role: "admin",
+		}));
+		expect(invite.response.status).toBe(201);
+		expect((await jsonRequest(`/v1/invitations/${invite.json!.id}/accept`, mutation(memberA.sessionCookie))).response.status).toBe(200);
+		expect(await db.select().from(sharingRefresh).where(eq(sharingRefresh.vaultId, orgB.vaultId))).toEqual([orgBTask]);
+
+		// POST /v1/vaults/:vaultId/key-requests/:id/complete flushes only the completed vault
+		const reqId = crypto.randomUUID();
+		const path = `/v1/vaults/${orgA.vaultId}/key-requests`;
+		const transfer = await startTransfer(path, memberA.sessionCookie, reqId);
+		expect((await jsonRequest(`${path}/${reqId}/approve`, mutation(orgA.sessionCookie, {
+			envelope: transfer.envelope,
+		}))).response.status).toBe(200);
+		expect((await jsonRequest(`${path}/${reqId}/complete`, mutation(memberA.sessionCookie, {
+			envelope: { ...DEFAULT_VAULT_WRAPPER.envelope, version: 2, binding: { vaultId: orgA.vaultId, userId: memberA.userId } },
+		}))).response.status).toBe(200);
+		expect(await db.select().from(sharingRefresh).where(eq(sharingRefresh.vaultId, orgB.vaultId))).toEqual([orgBTask]);
+
+		// PATCH /v1/organizations/:orgId/members/:userId performs zero flushes
+		expect((await jsonRequest(
+			`/v1/organizations/${orgA.organizationId}/members/${memberA.userId}`,
+			mutation(orgA.sessionCookie, { role: "member" }, "PATCH"),
+		)).response.status).toBe(200);
+		expect(await db.select().from(sharingRefresh).where(eq(sharingRefresh.vaultId, orgB.vaultId))).toEqual([orgBTask]);
+
+		// DELETE /v1/organizations/:orgId/members/:userId flushes only Org A
+		const removed = await jsonRequest<{ pending: boolean }>(
+			`/v1/organizations/${orgA.organizationId}/members/${memberA.userId}`,
+			mutation(orgA.sessionCookie, undefined, "DELETE"),
+		);
+		expect(removed.response.status).toBe(200);
+		expect(removed.json).toEqual({ pending: false });
+		expect(await db.select().from(sharingRefresh).where(eq(sharingRefresh.vaultId, orgA.vaultId))).toEqual([]);
+		expect(await db.select().from(sharingRefresh).where(eq(sharingRefresh.vaultId, orgB.vaultId))).toEqual([orgBTask]);
+	});
+
 	it("uses organization roles for all vault management and preserves content access on demotion", async () => {
 		const owner = await signUpAndCreateVault();
 		const admin = await signUpAccount();
@@ -72,20 +267,20 @@ describe("Plus organization sharing on Cloudflare", () => {
 		}));
 		expect(created.response.status).toBe(201);
 		// The owner can delete a vault created by someone else before receiving its key.
-		expect((await jsonRequest(`/v1/vaults/${created.json!.vault.id}`, mutation(owner.sessionCookie, undefined, "DELETE"))).response.status).toBe(202);
+		expect((await jsonRequest(`/v1/vaults/${created.json!.vault.id}`, mutation(owner.sessionCookie, undefined, "DELETE"))).response.status).toBe(200);
 		const id = crypto.randomUUID();
 		const path = `/v1/vaults/${owner.vaultId}/key-requests`;
-		expect((await jsonRequest(path, mutation(admin.sessionCookie, { id, publicKey: await receiverKey() }))).response.status).toBe(201);
+		const transfer = await startTransfer(path, admin.sessionCookie, id);
 		expect((await jsonRequest(`${path}/${id}/approve`, mutation(owner.sessionCookie, {
-			envelope: { version: 1, algorithm: "rsa-oaep-sha256", ciphertext: "A".repeat(512) },
+			envelope: transfer.envelope,
 		}))).response.status).toBe(200);
 		expect((await jsonRequest(`${path}/${id}/complete`, mutation(admin.sessionCookie, {
 			envelope: { ...DEFAULT_VAULT_WRAPPER.envelope, version: 2, binding: { vaultId: owner.vaultId, userId: admin.userId } },
 		}))).response.status).toBe(200);
-		const token = await issueSyncToken(admin.sessionCookie, owner.vaultId, "admin-device");
+		const token = await issueSyncToken(admin.sessionCookie, owner.vaultId, testId("admin-device"));
 		expect((await jsonRequest(`/v1/organizations/${owner.organizationId}/members/${admin.userId}`, mutation(owner.sessionCookie, { role: "member" }, "PATCH"))).response.status).toBe(200);
 		expect((await jsonRequest(`/v1/vaults/${owner.vaultId}/bootstrap`, { headers: { cookie: admin.sessionCookie } })).response.status).toBe(200);
-		expect((await apiRequest(`/v1/vaults/${owner.vaultId}/blobs/denied`, { headers: { authorization: `Bearer ${token.token}` } })).status).toBe(404);
+		expect((await apiRequest(`/v1/vaults/${owner.vaultId}/blobs/${testId("denied")}`, { headers: { authorization: `Bearer ${token.token}` } })).status).toBe(404);
 		expect((await jsonRequest(`/v1/vaults/${owner.vaultId}`, mutation(admin.sessionCookie, undefined, "DELETE"))).response.status).toBe(403);
 	});
 
@@ -107,7 +302,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 		expect(
 			(
 				await apiRequest(
-					"/api/auth/organization/invite-member",
+					"/v1/auth/organization/invite-member",
 					mutation(owner.sessionCookie, {
 						organizationId: owner.organizationId,
 						email: member.email,
@@ -166,24 +361,19 @@ describe("Plus organization sharing on Cloudflare", () => {
 		).toBe(403);
 		const requestId = crypto.randomUUID();
 		const path = `/v1/vaults/${owner.vaultId}/key-requests`;
-		const requested = await jsonRequest(
-			path,
-			mutation(member.sessionCookie, {
-				id: requestId,
-				publicKey: await receiverKey(),
-			}),
-		);
-		expect(requested.response.status).toBe(201);
+		expect((await jsonRequest(path, mutation(member.sessionCookie, {
+			id: requestId, publicKey: "A".repeat(564),
+		}))).response.status).toBe(400);
+		const transfer = await startTransfer(path, member.sessionCookie, requestId);
+		expect((await jsonRequest(`${path}/${requestId}/approve`, mutation(owner.sessionCookie, {
+			envelope: { version: 1, algorithm: "rsa-oaep-sha256", ciphertext: "A".repeat(512) },
+		}))).response.status).toBe(400);
 		expect(
 			(
 				await jsonRequest(
 					`${path}/${requestId}/approve`,
 					mutation(member.sessionCookie, {
-						envelope: {
-							version: 1,
-							algorithm: "rsa-oaep-sha256",
-							ciphertext: "A".repeat(512),
-						},
+						envelope: transfer.envelope,
 					}),
 				)
 			).response.status,
@@ -193,15 +383,19 @@ describe("Plus organization sharing on Cloudflare", () => {
 				await jsonRequest(
 					`${path}/${requestId}/approve`,
 					mutation(owner.sessionCookie, {
-						envelope: {
-							version: 1,
-							algorithm: "rsa-oaep-sha256",
-							ciphertext: "A".repeat(512),
-						},
+						envelope: transfer.envelope,
 					}),
 				)
 			).response.status,
 		).toBe(200);
+		const approved = await jsonRequest<{ envelopeJson: string }>(`${path}/${requestId}`, {
+			headers: { cookie: member.sessionCookie },
+		});
+		expect(approved.response.status).toBe(200);
+		expect(await clientOperation<string>({
+			op: "open", envelope: JSON.parse(approved.json!.envelopeJson),
+			privateKey: transfer.receiver.privateKey, context: transfer.context,
+		})).toBe(transfer.key);
 		const envelope = {
 			...DEFAULT_VAULT_WRAPPER.envelope,
 			version: 2,
@@ -225,7 +419,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 		const issued = await issueSyncToken(
 			member.sessionCookie,
 			owner.vaultId,
-			"member-device",
+			testId("member-device"),
 		);
 		const connected = await apiRequest(`/v1/vaults/${owner.vaultId}/socket`, {
 			headers: {
@@ -236,7 +430,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 		expect(connected.status).toBe(101);
 		const socket = connected.webSocket!;
 		socket.accept();
-		const ownerToken = await issueSyncToken(owner.sessionCookie, owner.vaultId, "owner-device");
+		const ownerToken = await issueSyncToken(owner.sessionCookie, owner.vaultId, testId("owner-device"));
 		const ownerConnection = await apiRequest(`/v1/vaults/${owner.vaultId}/socket`, {
 			headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": `${SYNC_WEBSOCKET_PROTOCOL}, ${SYNC_WEBSOCKET_AUTH_PROTOCOL_PREFIX}${ownerToken.token}` },
 		});
@@ -244,7 +438,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 		const ownerSocket = ownerConnection.webSocket!;
 		ownerSocket.accept();
 		// Every member with active vault access can edit encrypted content.
-		expect((await apiRequest(`/v1/vaults/${owner.vaultId}/blobs/member-edit`, {
+		expect((await apiRequest(`/v1/vaults/${owner.vaultId}/blobs/${testId("member-edit")}`, {
 			method: "PUT", headers: { authorization: `Bearer ${issued.token}`, "x-blob-size": "17" }, body: "member ciphertext",
 		})).status).toBe(201);
 		expect((await jsonRequest(`/v1/vaults/${owner.vaultId}`, mutation(member.sessionCookie, undefined, "DELETE"))).response.status).toBe(403);
@@ -276,7 +470,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 		expect(revocations).toContainEqual({ key: `user:${member.userId}`, minimum_version: 2 });
 		expect(
 			(
-				await apiRequest(`/v1/vaults/${owner.vaultId}/blobs/old-blob`, {
+				await apiRequest(`/v1/vaults/${owner.vaultId}/blobs/${testId("old-blob")}`, {
 					headers: { authorization: `Bearer ${issued.token}` },
 				})
 			).status,
@@ -287,7 +481,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 					"/v1/sync/token",
 					mutation(member.sessionCookie, {
 						vaultId: owner.vaultId,
-						localVaultId: "member-device",
+						localVaultId: testId("member-device"),
 					}),
 				)
 			).response.status,
@@ -313,11 +507,9 @@ describe("Plus organization sharing on Cloudflare", () => {
 		expect(reinvited.response.status).toBe(201);
 		expect((await jsonRequest(`/v1/invitations/${reinvited.json!.id}/accept`, mutation(member.sessionCookie))).response.status).toBe(200);
 		const renewedRequestId = crypto.randomUUID();
-		expect((await jsonRequest(path, mutation(member.sessionCookie, {
-			id: renewedRequestId, publicKey: await receiverKey(),
-		}))).response.status).toBe(201);
+		const renewedTransfer = await startTransfer(path, member.sessionCookie, renewedRequestId);
 		expect((await jsonRequest(`${path}/${renewedRequestId}/approve`, mutation(owner.sessionCookie, {
-			envelope: { version: 1, algorithm: "rsa-oaep-sha256", ciphertext: "A".repeat(512) },
+			envelope: renewedTransfer.envelope,
 		}))).response.status).toBe(200);
 		expect((await jsonRequest(`${path}/${renewedRequestId}/complete`, mutation(member.sessionCookie, {
 			envelope,
@@ -331,7 +523,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 				"Sec-WebSocket-Protocol": `${SYNC_WEBSOCKET_PROTOCOL}, ${SYNC_WEBSOCKET_AUTH_PROTOCOL_PREFIX}${issued.token}`,
 			},
 		})).status).toBe(403);
-		const renewed = await issueSyncToken(member.sessionCookie, owner.vaultId, "member-device");
+		const renewed = await issueSyncToken(member.sessionCookie, owner.vaultId, testId("member-device"));
 		const reconnected = await apiRequest(`/v1/vaults/${owner.vaultId}/socket`, {
 			headers: {
 				Upgrade: "websocket",
@@ -345,7 +537,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 			const reply = new Promise<unknown>((resolve) =>
 				renewedSocket.addEventListener("message", (event) => resolve(JSON.parse(String(event.data))), { once: true }),
 			);
-			renewedSocket.send(JSON.stringify({ type: "hello", requestId: "renewed-hello", lastKnownCursor: 0 }));
+			renewedSocket.send(JSON.stringify({ type: "hello", requestId: "renewed-hello", lastKnownCursor: 0, clientType: "cli", clientVersion: "0.1.0" }));
 			expect(await reply).toMatchObject({ type: "hello_ack", requestId: "renewed-hello" });
 		} finally {
 			renewedSocket.close();
@@ -360,7 +552,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 		const issued = await issueSyncToken(
 			owner.sessionCookie,
 			owner.vaultId,
-			"owner-device",
+			testId("owner-device"),
 		);
 
 		const connected = await apiRequest(`/v1/vaults/${owner.vaultId}/socket`, {
@@ -373,7 +565,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 		connected.webSocket!.accept();
 		expect(
 			(
-				await apiRequest(`/v1/vaults/${owner.vaultId}/blobs/paused-history`, {
+				await apiRequest(`/v1/vaults/${owner.vaultId}/blobs/${testId("paused-history")}`, {
 					method: "PUT",
 					headers: {
 						authorization: `Bearer ${issued.token}`,
@@ -399,7 +591,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 		expect(await stillConnected).toMatchObject({ type: "heartbeat_ack", requestId: "before-webhook" });
 		await deliverPolicyRefresh(owner.organizationId);
 		expect(await closed).toBe(1012);
-		expect((await apiRequest(`/v1/vaults/${owner.vaultId}/blobs/paused-history`, {
+		expect((await apiRequest(`/v1/vaults/${owner.vaultId}/blobs/${testId("paused-history")}`, {
 			headers: { authorization: `Bearer ${issued.token}` },
 		})).status).toBe(403);
 		expect((await apiRequest(`/v1/vaults/${owner.vaultId}/socket`, {
@@ -409,27 +601,27 @@ describe("Plus organization sharing on Cloudflare", () => {
 		await runInDurableObject(stub, async (instance, state) => {
 			const expiredAt = Date.now() - 1;
 			state.storage.sql.exec(
-				"UPDATE blobs SET delete_after=? WHERE blob_id='paused-history'",
-				expiredAt,
+				"UPDATE blobs SET delete_after=? WHERE blob_id=unhex(?, '-')",
+				expiredAt, testId("paused-history"),
 			);
 			state.storage.sql.exec(
 				`INSERT INTO entry_versions (
         version_id, entry_id, source_revision, op_type, blob_id, encrypted_metadata,
         reason, bucket_start_ms, captured_at, expires_at, created_by_user_id, created_by_local_vault_id
-      ) VALUES ('retained-version', 'old-entry', 1, 'upsert', 'paused-history', 'ciphertext', 'auto', NULL, 1, ?, 'owner', 'device')`,
-				expiredAt,
+      ) VALUES (unhex(?, '-'), unhex(?, '-'), 1, 'upsert', unhex(?, '-'), 'ciphertext', 'auto', NULL, 1, ?, 'owner', unhex(?, '-'))`,
+				testId("retained-version"), testId("old-entry"), testId("paused-history"), expiredAt, testId("device"),
 			);
 			await (instance as unknown as { runGc(): Promise<void> }).runGc();
 			expect(
 				state.storage.sql
 					.exec(
-						"SELECT version_id FROM entry_versions WHERE version_id='retained-version'",
+						"SELECT version_id FROM entry_versions WHERE version_id=unhex(?, '-')", testId("retained-version"),
 					)
 					.toArray(),
 			).toHaveLength(1);
 			expect(
 				state.storage.sql
-					.exec("SELECT blob_id FROM blobs WHERE blob_id='paused-history'")
+					.exec("SELECT blob_id FROM blobs WHERE blob_id=unhex(?, '-')", testId("paused-history"))
 					.toArray(),
 			).toHaveLength(1);
 		});
@@ -437,7 +629,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 			"/v1/sync/token",
 			mutation(owner.sessionCookie, {
 				vaultId: owner.vaultId,
-				localVaultId: "owner-device",
+				localVaultId: testId("owner-device"),
 			}),
 		);
 		expect(denied.response.status).toBe(403);
@@ -448,12 +640,13 @@ describe("Plus organization sharing on Cloudflare", () => {
 				state.storage.sql
 					.exec<{
 						days: number;
+						quota: number;
 					}>(
-						"SELECT version_history_retention_days AS days FROM coordinator_state",
+						"SELECT version_history_retention_days AS days, storage_limit_bytes AS quota FROM coordinator_state",
 					)
 					.toArray()[0],
 		);
-		expect(row.days).toBe(365);
+		expect(row).toMatchObject({ days: 365, quota: 30_000_000 });
 		expect(
 			(
 				await env.DB.prepare(
@@ -469,7 +662,10 @@ describe("Plus organization sharing on Cloudflare", () => {
 			.bind(Date.now() + 86400000, owner.organizationId)
 			.run();
 		await deliverPolicyRefresh(owner.organizationId);
-		const renewed = await issueSyncToken(owner.sessionCookie, owner.vaultId, "renewed-owner-device");
+		expect(await runInDurableObject(stub, async (_, state) =>
+			state.storage.sql.exec("SELECT storage_limit_bytes FROM coordinator_state").one().storage_limit_bytes,
+		)).toBe(5_000_000_000);
+		const renewed = await issueSyncToken(owner.sessionCookie, owner.vaultId, testId("renewed-owner-device"));
 		const resumed = await apiRequest(`/v1/vaults/${owner.vaultId}/socket`, {
 			headers: { Upgrade: "websocket", "Sec-WebSocket-Protocol": `${SYNC_WEBSOCKET_PROTOCOL}, ${SYNC_WEBSOCKET_AUTH_PROTOCOL_PREFIX}${renewed.token}` },
 		});
@@ -482,7 +678,7 @@ describe("Plus organization sharing on Cloudflare", () => {
 					"/v1/sync/token",
 					mutation(owner.sessionCookie, {
 						vaultId: owner.vaultId,
-						localVaultId: "owner-device",
+						localVaultId: testId("owner-device"),
 					}),
 				)
 			).response.status,

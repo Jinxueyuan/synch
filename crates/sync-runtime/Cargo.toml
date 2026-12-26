@@ -1,0 +1,34 @@
+[package]
+name = "sync-runtime"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[features]
+test-support = []
+
+[dependencies]
+sha2 = "0.10"
+base64 = { version = "0.22", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sync-content = { path = "../sync-content" }
+sync-core = { path = "../sync-core" }
+sync-diagnostics = { path = "../sync-diagnostics" }
+sync-merge = { path = "../sync-merge" }
+sync-platform = { path = "../sync-platform" }
+sync-scheduler = { path = "../sync-scheduler" }
+sync-protocol = { path = "../sync-protocol" }
+sync-resources = { path = "../sync-resources" }
+sync-rules = { path = "../sync-rules" }
+sync-vault-io = { path = "../sync-vault-io" }
+sync-vault-store = { path = "../sync-vault-store" }
+
+[dev-dependencies]
+syn = { version = "3", default-features = false, features = ["full", "parsing", "visit"] }
+sync-native = { path = "../sync-native" }
+sync-protocol = { path = "../sync-protocol", features = ["test-support"] }
+sync-vault-io = { path = "../sync-vault-io", features = ["test-support"] }
+sync-vault-store = { path = "../sync-vault-store", features = ["test-support"] }
+zeroize = "1"

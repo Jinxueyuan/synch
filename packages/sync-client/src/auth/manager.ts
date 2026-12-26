@@ -1,28 +1,21 @@
-import {
-  isOffline as detectOffline,
-  isOfflineLikeError,
-  type OfflineDetector,
-} from "../http/network-status";
+import { hostTimers } from "@synch/sync-transport/platform";
+import { isOffline as detectOffline, isOfflineLikeError, type OfflineDetector } from "@synch/sync-transport/http";
 import {
   AuthClient,
   type AuthenticatedUserSession,
   type DeviceAuthorizationPollResult,
   type DeviceAuthorizationStart,
 } from "./client";
+import { sessionReadiness, type AuthReadiness, type AuthStatus } from "./session";
 import type { AuthSessionTokenStore } from "./session-token-store";
 
-export type AuthReadiness =
-  | { state: "anonymous" }
-  | { state: "verified"; token: string }
-  | { state: "pending_network"; token: string }
-  | { state: "rejected"; token: string };
-
-// Auth state for UI display. Label formatting lives in the host app layer.
-export type AuthStatus =
-  | { state: "signed_in"; displayName: string }
-  | { state: "pending_network" }
-  | { state: "needs_relogin" }
-  | { state: "not_signed_in" };
+export type AuthInitializationResult =
+  | { kind: "verified" }
+  | { kind: "fallback_verified"; verificationError: unknown }
+  | { kind: "anonymous" }
+  | { kind: "rejected" }
+  | { kind: "pending_network" }
+  | { kind: "cancelled" };
 
 // Auth events that require user notification. Message formatting lives in the
 // host app layer.
@@ -51,31 +44,62 @@ export interface AuthManagerDeps {
 }
 
 interface DeviceLoginRun {
-  cancelled: boolean;
+  readonly apiBaseUrl: string;
+  state: "starting" | "cancelled" | DeviceAuthorizationStart;
 }
 
 export class AuthManager {
   private authSessionToken = "";
-  private authSessionVerified = false;
-  private authNeedsRelogin = false;
-  private authPendingNetworkVerification = false;
-  private authDisplayName = "";
+  private status: AuthStatus = { state: "not_signed_in" };
   private readonly authClient: AuthClient;
   private deviceLoginRun: DeviceLoginRun | null = null;
-  private deviceAuthorization: DeviceAuthorizationStart | null = null;
 
   constructor(private readonly deps: AuthManagerDeps) {
     this.authClient = deps.authClient;
   }
 
-  async initialize(): Promise<void> {
-    this.authSessionToken = await this.deps.sessionTokenStore.read();
-    this.authSessionVerified = false;
-    if (!this.authSessionToken) {
-      return;
+  // A successful authenticated request can verify a saved session before its
+  // display name is needed. A rejected request may only concern the resource.
+  async initialize(verifySession?: () => Promise<void>, signal?: AbortSignal): Promise<AuthInitializationResult> {
+    const previous = this.status;
+    const token = (await this.deps.sessionTokenStore.read()).trim();
+    if (signal?.aborted || previous !== this.status) return { kind: "cancelled" };
+    this.authSessionToken = token;
+    this.status = { state: "not_signed_in" };
+    if (!token) return { kind: "anonymous" };
+    if (detectOffline(this.deps.isOffline)) {
+      this.status = { state: "pending_network" };
+      return { kind: "pending_network" };
     }
+    if (!verifySession) return this.checkStoredSession(signal);
 
-    await this.refreshReadiness();
+    const status = this.status;
+    try {
+      await verifySession();
+    } catch (verificationError) {
+      if (signal?.aborted || status !== this.status) return { kind: "cancelled" };
+      if (isOfflineLikeError(verificationError, this.deps.isOffline)) {
+        this.status = { state: "pending_network" };
+        return { kind: "pending_network" };
+      }
+      const result = await this.checkStoredSession(signal);
+      return result.kind === "verified" ? { kind: "fallback_verified", verificationError } : result;
+    }
+    if (signal?.aborted || status !== this.status) return { kind: "cancelled" };
+    this.status = { state: "signed_in", displayName: null };
+    return { kind: "verified" };
+  }
+
+  private async checkStoredSession(signal?: AbortSignal): Promise<AuthInitializationResult> {
+    // A newer verification can use the same saved token. Only this lookup's
+    // own result can confirm a failure from the original verifier.
+    const checked = await this.refreshIdentity(signal);
+    if (signal?.aborted || checked !== this.status) return { kind: "cancelled" };
+    return { kind: this.getReadiness().state };
+  }
+
+  async ensureDisplayName(): Promise<void> {
+    if (this.status.state === "signed_in" && this.status.displayName === null) await this.refreshIdentity();
   }
 
   getAuthSessionToken(): string {
@@ -83,99 +107,65 @@ export class AuthManager {
   }
 
   getAuthStatus(): AuthStatus {
-    if (!this.hasAuthenticatedSession()) {
-      if (this.authPendingNetworkVerification) {
-        return { state: "pending_network" };
-      }
-
-      if (this.authNeedsRelogin) {
-        return { state: "needs_relogin" };
-      }
-
-      return { state: "not_signed_in" };
-    }
-
-    return { state: "signed_in", displayName: this.authDisplayName };
+    return { ...this.status };
   }
 
   hasAuthenticatedSession(): boolean {
-    return this.authSessionVerified;
+    return this.status.state === "signed_in";
   }
 
   getReadiness(): AuthReadiness {
-    const token = this.authSessionToken.trim();
-    if (!token) {
-      return { state: "anonymous" };
-    }
-
-    if (this.authSessionVerified) {
-      return { state: "verified", token };
-    }
-
-    if (this.authPendingNetworkVerification) {
-      return { state: "pending_network", token };
-    }
-
-    if (this.authNeedsRelogin) {
-      return { state: "rejected", token };
-    }
-
-    return { state: "pending_network", token };
+    return sessionReadiness(this.authSessionToken, this.status);
   }
 
   async refreshReadiness(): Promise<AuthReadiness> {
-    const token = this.authSessionToken.trim();
-    if (!token) {
-      this.authSessionVerified = false;
-      this.authNeedsRelogin = false;
-      this.authPendingNetworkVerification = false;
-      this.authDisplayName = "";
-      return { state: "anonymous" };
+    const readiness = this.getReadiness();
+    if (readiness.state === "anonymous") {
+      this.status = { state: "not_signed_in" };
+      return readiness;
     }
 
-    if (this.authSessionVerified) {
-      return { state: "verified", token };
-    }
+    if (readiness.state === "verified") return readiness;
 
     if (detectOffline(this.deps.isOffline)) {
-      this.markAuthPendingNetworkVerification();
+      this.status = { state: "pending_network" };
       return this.getReadiness();
     }
 
-    if (this.authNeedsRelogin) {
-      return { state: "rejected", token };
-    }
+    if (readiness.state === "rejected") return readiness;
 
     await this.refreshIdentity();
     return this.getReadiness();
   }
 
   isDeviceLoginInProgress(): boolean {
-    return this.deviceLoginRun !== null && !this.deviceLoginRun.cancelled;
+    return this.deviceLoginRun !== null && this.deviceLoginRun.state !== "cancelled";
   }
 
   async beginDeviceLogin(): Promise<boolean> {
     const activeRun = this.deviceLoginRun;
-    if (activeRun && !activeRun.cancelled) {
-      this.reopenDeviceLogin();
+    if (activeRun && activeRun.state !== "cancelled") {
+      if (activeRun.state === "starting") {
+        this.deps.notify({ type: "device_sign_in_starting" });
+      } else {
+        this.openDeviceLogin(activeRun.state);
+      }
       return false;
     }
 
-    const run: DeviceLoginRun = { cancelled: false };
+    const run: DeviceLoginRun = { state: "starting", apiBaseUrl: this.deps.getApiBaseUrl() };
     this.deviceLoginRun = run;
-    this.deviceAuthorization = null;
     this.deps.refreshUi();
-    const apiBaseUrl = this.deps.getApiBaseUrl();
 
     try {
       const authorization = await this.authClient.startDeviceAuthorization(
-        apiBaseUrl,
+        run.apiBaseUrl,
       );
       if (!this.isActiveDeviceLoginRun(run)) {
         return true;
       }
 
-      this.deviceAuthorization = authorization;
+      run.state = authorization;
       this.deps.refreshUi();
 
       this.openDeviceLogin(authorization);
@@ -187,23 +177,23 @@ export class AuthManager {
         await this.wait(pollDelayMs);
 
         if (!this.isActiveDeviceLoginRun(run)) {
-          break;
+          return true;
         }
 
         const poll = await this.authClient.pollDeviceAuthorization(
-          apiBaseUrl,
+          run.apiBaseUrl,
           authorization.deviceCode,
         );
 
         if (!this.isActiveDeviceLoginRun(run)) {
-          break;
+          return true;
         }
 
         if (poll.status === "approved") {
-          this.notify({ type: "approval_received" });
+          this.deps.notify({ type: "approval_received" });
           const completed = await this.completeDeviceLogin(poll, run);
           if (completed) {
-            this.notify({ type: "signed_in" });
+            this.deps.notify({ type: "signed_in" });
           }
           return true;
         }
@@ -213,15 +203,13 @@ export class AuthManager {
           continue;
         }
 
-        this.notify({ type: "device_sign_in_failed", message: poll.message });
+        this.deps.notify({ type: "device_sign_in_failed", message: poll.message });
         return true;
       }
 
-      if (!this.isActiveDeviceLoginRun(run)) {
-        return true;
+      if (this.isActiveDeviceLoginRun(run)) {
+        this.deps.notify({ type: "device_sign_in_expired" });
       }
-
-      this.notify({ type: "device_sign_in_expired" });
       return true;
     } catch (error) {
       if (!this.isActiveDeviceLoginRun(run)) {
@@ -229,12 +217,11 @@ export class AuthManager {
       }
 
       const message = error instanceof Error ? error.message : String(error);
-      this.notify({ type: "device_sign_in_failed", message });
+      this.deps.notify({ type: "device_sign_in_failed", message });
       return true;
     } finally {
       if (this.deviceLoginRun === run) {
         this.deviceLoginRun = null;
-        this.deviceAuthorization = null;
         this.deps.refreshUi();
       }
     }
@@ -242,36 +229,40 @@ export class AuthManager {
 
   cancelDeviceLogin(): void {
     const run = this.deviceLoginRun;
-    if (!run || run.cancelled) {
+    if (!run || run.state === "cancelled") {
       return;
     }
 
-    run.cancelled = true;
-    this.deviceAuthorization = null;
-    this.notify({ type: "device_sign_in_canceled" });
+    run.state = "cancelled";
+    this.deps.notify({ type: "device_sign_in_canceled" });
     this.deps.refreshUi();
   }
 
-  async signOutDevice(): Promise<void> {
-    if (!this.authSessionToken.trim()) {
-      return;
-    }
+  async signOutDevice(): Promise<"signed_out" | "local_only" | "anonymous" | "clear_failed"> {
+    if (!this.authSessionToken.trim()) return "anonymous";
 
     const apiBaseUrl = this.deps.getApiBaseUrl();
-
+    let revoked = false;
     try {
-      if (this.authSessionToken) {
-        await this.authClient.signOut(
-          apiBaseUrl,
-          this.authSessionToken,
-        );
-      }
-    } finally {
-      await this.clearLocalAuthSession();
-      this.deps.refreshUi();
+      await this.authClient.signOut(apiBaseUrl, this.authSessionToken);
+      revoked = true;
+    } catch {
+      // A failed revocation must still allow local sign-out.
     }
 
-    this.notify({ type: "signed_out" });
+    // Keep the session available for retry until the persisted token is gone.
+    try {
+      await this.deps.sessionTokenStore.clear();
+    } catch {
+      return "clear_failed";
+    }
+    this.authSessionToken = "";
+    this.status = { state: "not_signed_in" };
+    this.deps.refreshUi();
+    if (!revoked) return "local_only";
+
+    this.deps.notify({ type: "signed_out" });
+    return "signed_out";
   }
 
   private async completeDeviceLogin(
@@ -283,7 +274,7 @@ export class AuthManager {
     }
 
     const session = await this.authClient.getAuthenticatedUser(
-      this.deps.getApiBaseUrl(),
+      run.apiBaseUrl,
       poll.accessToken,
     );
     if (!session) {
@@ -295,51 +286,29 @@ export class AuthManager {
     }
 
     this.authSessionToken = poll.accessToken;
-    this.applyVerifiedSession(session);
+    this.status = verifiedStatus(session);
     await this.deps.sessionTokenStore.write(this.authSessionToken);
     this.deps.refreshUi();
     return true;
   }
 
-  private notify(event: AuthNoticeEvent): void {
-    this.deps.notify(event);
-  }
-
-  private reopenDeviceLogin(): void {
-    if (!this.deviceAuthorization) {
-      this.notify({ type: "device_sign_in_starting" });
-      return;
-    }
-
-    this.openDeviceLogin(this.deviceAuthorization);
-  }
-
   private isActiveDeviceLoginRun(run: DeviceLoginRun): boolean {
-    return this.deviceLoginRun === run && !run.cancelled;
+    return this.deviceLoginRun === run && run.state !== "cancelled" &&
+      run.apiBaseUrl === this.deps.getApiBaseUrl();
   }
 
   private openDeviceLogin(authorization: DeviceAuthorizationStart): void {
-    this.notify({ type: "opening_browser", code: authorization.userCode });
-    this.openExternalUrl(
-      withDeviceLoginReturnUri(
-        withDeviceLoginLocale(
-          authorization.verificationUriComplete,
-          this.deps.getLocale(),
-        ),
-        this.deps.deviceLoginReturnUri,
-      ),
-    );
-  }
-
-  private openExternalUrl(url: string): void {
+    this.deps.notify({ type: "opening_browser", code: authorization.userCode });
+    const localized = withQueryParam(authorization.verificationUriComplete, "lang", this.deps.getLocale());
+    const returnUri = this.deps.deviceLoginReturnUri;
+    const url = returnUri ? withQueryParam(localized, "return_uri", returnUri) : localized;
     if (this.deps.openExternalUrl) {
       this.deps.openExternalUrl(url);
       return;
     }
 
-    const open = (globalThis as { open?: typeof globalThis.open }).open;
-    if (typeof open === "function") {
-      open(url, "_blank", "noopener,noreferrer");
+    if (typeof window !== "undefined" && typeof window.open === "function") {
+      window.open(url, "_blank", "noopener,noreferrer");
       return;
     }
 
@@ -352,84 +321,55 @@ export class AuthManager {
     }
 
     return new Promise((resolve) => {
-      setTimeout(resolve, ms);
+      hostTimers().setTimeout(resolve, ms);
     });
   }
 
-  private async refreshIdentity(): Promise<void> {
+  // Manual sync and an online event can both retry the same startup check.
+  private identityRequest?: { status: AuthStatus; done: Promise<AuthStatus | undefined> };
+
+  private async refreshIdentity(signal?: AbortSignal): Promise<AuthStatus | undefined> {
+    const status = this.status;
+    if (this.identityRequest?.status === status) return this.identityRequest.done;
+    const done = this.loadIdentity(status, signal);
+    this.identityRequest = { status, done };
     try {
-      const session = await this.authClient.getAuthenticatedUser(
-        this.deps.getApiBaseUrl(),
-        this.authSessionToken,
-      );
-      if (!session) {
-        this.markAuthNeedsRelogin();
-        return;
-      }
-
-      this.applyVerifiedSession(session);
-    } catch (error) {
-      if (isOfflineLikeError(error, this.deps.isOffline)) {
-        this.markAuthPendingNetworkVerification();
-        return;
-      }
-
-      this.markAuthNeedsRelogin();
+      return await done;
     } finally {
-      this.deps.refreshUi();
+      if (this.identityRequest?.done === done) this.identityRequest = undefined;
     }
   }
 
-  private applyVerifiedSession(session: AuthenticatedUserSession): void {
-    this.authSessionVerified = true;
-    this.authNeedsRelogin = false;
-    this.authPendingNetworkVerification = false;
-    this.authDisplayName = session.email || session.name || "";
-  }
-
-  private markAuthPendingNetworkVerification(): void {
-    this.authSessionVerified = false;
-    this.authNeedsRelogin = false;
-    this.authPendingNetworkVerification = true;
-    this.authDisplayName = "";
-  }
-
-  private markAuthNeedsRelogin(): void {
-    this.authSessionVerified = false;
-    this.authNeedsRelogin = true;
-    this.authPendingNetworkVerification = false;
-    this.authDisplayName = "";
-  }
-
-  private async clearLocalAuthSession(): Promise<void> {
-    this.authSessionToken = "";
-    this.authSessionVerified = false;
-    this.authNeedsRelogin = false;
-    this.authPendingNetworkVerification = false;
-    this.authDisplayName = "";
-    await this.deps.sessionTokenStore.clear();
+  private async loadIdentity(status: AuthStatus, signal?: AbortSignal): Promise<AuthStatus | undefined> {
+    const displayOnly = status.state === "signed_in";
+    let next: AuthStatus;
+    try {
+      const session = await this.authClient.getAuthenticatedUser(this.deps.getApiBaseUrl(), this.authSessionToken);
+      // A missing profile during a display-only lookup cannot revoke a verified session.
+      if (displayOnly && !session) return;
+      next = session ? verifiedStatus(session) : { state: "needs_relogin" };
+    } catch (error) {
+      if (displayOnly) return;
+      next = isOfflineLikeError(error, this.deps.isOffline)
+        ? { state: "pending_network" }
+        : { state: "needs_relogin" };
+    }
+    if (signal?.aborted || status !== this.status) return;
+    this.status = next;
+    this.deps.refreshUi();
+    return next;
   }
 }
 
-function withDeviceLoginLocale(url: string, locale: string): string {
-  try {
-    const localizedUrl = new URL(url);
-    localizedUrl.searchParams.set("lang", locale);
-    return localizedUrl.toString();
-  } catch {
-    return url;
-  }
+function verifiedStatus(session: AuthenticatedUserSession): AuthStatus {
+  return { state: "signed_in", displayName: session.email || session.name || "" };
 }
 
-function withDeviceLoginReturnUri(url: string, returnUri?: string): string {
-  if (!returnUri) {
-    return url;
-  }
-
+function withQueryParam(url: string, name: string, value: string): string {
   try {
-    const deviceUrl = new URL(url);
-    deviceUrl.searchParams.set("return_uri", returnUri);
-    return deviceUrl.toString();
+    const target = new URL(url);
+    target.searchParams.set(name, value);
+    return target.toString();
   } catch {
     return url;
   }

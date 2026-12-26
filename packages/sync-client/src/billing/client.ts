@@ -1,4 +1,4 @@
-import { stripTrailingSlash, type HttpClient } from "../http/request";
+import { stripTrailingSlash, type HttpClient } from "@synch/sync-transport/http";
 
 export type BillingPlanId = "free" | "starter" | "plus" | "self_hosted";
 export type BillingInterval = "monthly" | "annual";
@@ -44,7 +44,7 @@ export function parseBillingStatus(value: unknown): BillingStatus {
     throw new Error("invalid billing status response");
   }
 
-  const json = value as Partial<BillingStatus>;
+  const json = value as Record<string, unknown>;
   if (
     !isBillingPlanId(json.planId) ||
     !isBillingIntervalOrNull(json.billingInterval) ||

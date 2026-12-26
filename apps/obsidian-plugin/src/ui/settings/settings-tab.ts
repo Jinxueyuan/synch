@@ -1,5 +1,6 @@
-import { App, Plugin, PluginSettingTab, type SettingDefinitionItem } from "obsidian";
+import { App, Plugin, PluginSettingTab, type ButtonComponent, type SettingDefinitionItem } from "obsidian";
 
+import { ServerVersionRow } from "./server-version";
 import type { SynchUiEvent } from "../ui-events";
 import type { SynchSettingsController } from "./controller";
 import {
@@ -10,16 +11,19 @@ import {
   type SynchSettingDefinitionsHost,
 } from "./setting-definitions";
 import type {
+  ConflictRowSettingControls,
   StorageRowSettingControls,
-  SyncDiagnosticsSettingControls,
   SyncRowSettingControls,
 } from "./sections";
 
 export class SynchSettingTab extends PluginSettingTab {
+  private signInButton: ButtonComponent | null = null;
   private syncRowControls: SyncRowSettingControls | null = null;
   private storageRowControls: StorageRowSettingControls | null = null;
-  private syncDiagnosticsControls: SyncDiagnosticsSettingControls | null = null;
+  private conflictRowControls: ConflictRowSettingControls | null = null;
+  private serverVersion = new ServerVersionRow();
   private showSelfHostedServerUrl: boolean | null = null;
+  private isRetryingConnection = false;
 
   constructor(
     app: App,
@@ -34,9 +38,7 @@ export class SynchSettingTab extends PluginSettingTab {
     // after a vault disconnect). Drop the previous render's controls so
     // stale rows stop receiving UI events; rows still present re-register
     // their controls from their render callbacks.
-    this.syncRowControls = null;
-    this.storageRowControls = null;
-    this.syncDiagnosticsControls = null;
+    this.disposeControls();
     return buildSynchSettingDefinitions(this.createDefinitionsHost());
   }
 
@@ -56,12 +58,17 @@ export class SynchSettingTab extends PluginSettingTab {
     this.update();
   }
 
-  refreshFileSizeBlockedWarning(): void {
-    this.syncRowControls?.refreshFileSizeBlockedWarning();
+  private disposeControls(): void {
+    this.signInButton = null;
+    this.syncRowControls?.dispose();
+    this.syncRowControls = null;
+    this.storageRowControls?.dispose();
+    this.storageRowControls = null;
+    this.conflictRowControls = null;
   }
 
   /**
-   * These events only affect in-place widgets (sync status, diagnostics log).
+   * These events only affect in-place widgets (sync status, storage, path warnings).
    * When the corresponding controls are not rendered — settings closed, or
    * the section is absent — the event is dropped: the widgets read fresh
    * state on the next render, and none of these events change the setting
@@ -70,45 +77,53 @@ export class SynchSettingTab extends PluginSettingTab {
    */
   handleUiEvent(event: SynchUiEvent): void {
     switch (event.type) {
+      case "server-save-state-changed":
+        this.signInButton?.setDisabled(this.controller.isChangingApiServer());
+        return;
       case "sync-status-changed":
         this.syncRowControls?.refreshSyncStatus();
         return;
       case "storage-status-changed":
         this.storageRowControls?.refreshStorageStatus();
         return;
-      case "file-size-blocked-changed":
-        this.refreshFileSizeBlockedWarning();
+      case "blocked-file-changed":
+        this.syncRowControls?.refreshBlockedFileWarning();
         return;
-      case "sync-log-changed":
-        this.syncDiagnosticsControls?.refreshSyncLogs();
+      case "conflict-count-changed":
+        this.conflictRowControls?.refreshConflictCount();
         return;
     }
   }
 
   hide(): void {
-    this.syncRowControls = null;
-    this.storageRowControls = null;
-    this.syncDiagnosticsControls = null;
+    this.disposeControls();
+    this.serverVersion = new ServerVersionRow();
     super.hide();
   }
 
   private createDefinitionsHost(): SynchSettingDefinitionsHost {
     return {
       app: this.app,
+      serverVersion: this.serverVersion,
       controller: this.controller,
       showSelfHostedServerUrl: this.showSelfHostedServerUrl,
       setShowSelfHostedServerUrl: (value) => {
         this.showSelfHostedServerUrl = value;
       },
+      isRetryingConnection: this.isRetryingConnection,
+      setRetryingConnection: (value) => {
+        this.isRetryingConnection = value;
+      },
       requestRefresh: () => this.refresh(),
+      setSignInButton: (button) => { this.signInButton = button; },
       setSyncRowControls: (controls) => {
         this.syncRowControls = controls;
       },
       setStorageRowControls: (controls) => {
         this.storageRowControls = controls;
       },
-      setSyncDiagnosticsControls: (controls) => {
-        this.syncDiagnosticsControls = controls;
+      setConflictRowControls: (controls) => {
+        this.conflictRowControls = controls;
       },
     };
   }

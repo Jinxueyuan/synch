@@ -1,7 +1,7 @@
 import { ContextRequestCache } from "./context-request-cache";
 import { BillingClient } from "@synch/sync-client/billing";
 import { defaultHttpClient } from "../adapters/http";
-import { buildBillingWebPageUrl } from "./billing-web-url";
+import { buildBillingWebPageUrl, type BillingWebPage } from "./billing-web-url";
 import { getServerDeployment } from "../config";
 import { getSynchLocale } from "../i18n";
 import { openExternalUrl } from "../adapters/external-browser";
@@ -42,30 +42,12 @@ export class SynchSubscriptionService {
     return this.subscriptionStatus;
   }
 
-  async ensureSubscriptionStatusCheck(): Promise<void> {
-    this.cache.syncContext();
-    if (
-      !this.deps.hasAuthenticatedSession() ||
-      getServerDeployment(this.deps.getApiBaseUrl()) !== "official_cloud"
-    ) {
-      this.clearSubscriptionStatus();
-      return;
-    }
-
-    await this.checkSubscriptionStatus();
+  ensureSubscriptionStatusCheck(): Promise<void> {
+    return this.checkSubscriptionStatus(false);
   }
 
-  async retrySubscriptionStatusCheck(): Promise<void> {
-    this.cache.syncContext();
-    if (
-      !this.deps.hasAuthenticatedSession() ||
-      getServerDeployment(this.deps.getApiBaseUrl()) !== "official_cloud"
-    ) {
-      this.clearSubscriptionStatus();
-      return;
-    }
-
-    await this.checkSubscriptionStatus(true);
+  retrySubscriptionStatusCheck(): Promise<void> {
+    return this.checkSubscriptionStatus(true);
   }
 
   clearSubscriptionStatus(): void {
@@ -76,24 +58,29 @@ export class SynchSubscriptionService {
     this.openBillingWebPage("billing");
   }
 
-  openPricingPage(): void {
-    this.openBillingWebPage("pricing");
+  openUpgradePage(): void {
+    this.openBillingWebPage("upgrade");
   }
 
-  private openBillingWebPage(page: "pricing" | "billing"): void {
-    const url = buildBillingWebPageUrl(
+  private openBillingWebPage(page: BillingWebPage): void {
+    openExternalUrl(buildBillingWebPageUrl(
       this.deps.getApiBaseUrl(),
       page,
       getSynchLocale(),
-    );
-    const scopedUrl = new URL(url);
-    const organizationId = this.deps.getOrganizationId?.();
-    if (organizationId)
-      scopedUrl.searchParams.set("organizationId", organizationId);
-    openExternalUrl(scopedUrl.toString());
+      this.deps.getOrganizationId?.(),
+    ));
   }
 
-  private async checkSubscriptionStatus(force = false): Promise<void> {
+  private async checkSubscriptionStatus(force: boolean): Promise<void> {
+    this.cache.syncContext();
+    if (
+      !this.deps.hasAuthenticatedSession() ||
+      getServerDeployment(this.deps.getApiBaseUrl()) !== "official_cloud"
+    ) {
+      this.clearSubscriptionStatus();
+      return;
+    }
+
     const sessionToken = this.deps.getAuthSessionToken().trim();
     if (!sessionToken) {
       this.clearSubscriptionStatus();

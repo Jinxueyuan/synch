@@ -6,7 +6,10 @@ import type { Plugin } from "obsidian";
 const TEST_CONFIG_DIR = ".test-config";
 
 export function createTestPlugin(
-  options: { configDir?: string } = {},
+  options: {
+    configDir?: string;
+    onFileChange?: (path: string, size: number | null, previousPath?: string) => void;
+  } = {},
 ): Plugin {
   const configDir = options.configDir ?? TEST_CONFIG_DIR;
   const pluginDir = `${configDir}/plugins/synch`;
@@ -14,6 +17,15 @@ export function createTestPlugin(
   const localStorage = new Map<string, unknown>();
   const directories = new Set([pluginDir]);
   const files = new Map<string, string | Uint8Array>();
+
+  function size(file: string | Uint8Array) {
+    return typeof file === "string" ? new TextEncoder().encode(file).byteLength : file.byteLength;
+  }
+
+  function put(path: string, file: string | Uint8Array, previousPath?: string) {
+    files.set(path, file);
+    options.onFileChange?.(path, size(file), previousPath);
+  }
 
   return {
     manifest: {
@@ -52,7 +64,7 @@ export function createTestPlugin(
                 type: "file",
                 ctime: 1,
                 mtime: 1,
-                size: typeof file === "string" ? file.length : file.byteLength,
+                size: size(file),
               };
             }
 
@@ -115,6 +127,7 @@ export function createTestPlugin(
           },
           async readBinary(path: string): Promise<ArrayBuffer> {
             const file = files.get(path);
+            if (typeof file === "string") return new TextEncoder().encode(file).buffer;
             if (!(file instanceof Uint8Array)) {
               throw new Error(`missing test file: ${path}`);
             }
@@ -122,10 +135,26 @@ export function createTestPlugin(
             return file.slice().buffer;
           },
           async write(path: string, value: string): Promise<void> {
-            files.set(path, value);
+            put(path, value);
+          },
+          async process(path: string, transform: (value: string) => string): Promise<string> {
+            const current = files.get(path);
+            if (current === undefined) throw new Error(`missing test file: ${path}`);
+            const replacement = transform(typeof current === "string" ? current :
+              new TextDecoder("utf-8", { ignoreBOM: true }).decode(current));
+            put(path, replacement);
+            return replacement;
           },
           async writeBinary(path: string, value: ArrayBuffer): Promise<void> {
-            files.set(path, new Uint8Array(value));
+            put(path, new Uint8Array(value));
+          },
+          async copy(source: string, destination: string): Promise<void> {
+            const value = files.get(source);
+            if (value === undefined) throw new Error(`missing test file: ${source}`);
+            if (files.has(destination) || directories.has(destination)) {
+              throw Object.assign(new Error("Destination exists"), { code: "EEXIST" });
+            }
+            put(destination, typeof value === "string" ? value : value.slice());
           },
           async rename(oldPath: string, newPath: string): Promise<void> {
             const value = files.get(oldPath);
@@ -133,10 +162,10 @@ export function createTestPlugin(
               throw new Error(`missing test file: ${oldPath}`);
             }
             files.delete(oldPath);
-            files.set(newPath, value);
+            put(newPath, value, oldPath);
           },
           async remove(path: string): Promise<void> {
-            files.delete(path);
+            if (files.delete(path)) options.onFileChange?.(path, null);
           },
           async mkdir(path: string): Promise<void> {
             directories.add(path);

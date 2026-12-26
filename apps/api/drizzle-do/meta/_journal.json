@@ -64,6 +64,48 @@
       "when": 1790557279952,
       "tag": "0008_sync_access_revocations",
       "breakpoints": true
+    },
+    {
+      "idx": 9,
+      "version": "6",
+      "when": 1797081661541,
+      "tag": "0009_pack_uuid_ids",
+      "breakpoints": true
+    },
+    {
+      "idx": 10,
+      "version": "6",
+      "when": 1797296383836,
+      "tag": "0010_sync_v3_objects",
+      "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1797756043283,
+      "tag": "0011_read_transfer_root",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1797775817170,
+      "tag": "0012_remove_file_size_limit",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1797914648315,
+      "tag": "0013_health_counts",
+      "breakpoints": true
+    },
+    {
+      "idx": 14,
+      "version": "6",
+      "when": 1797971986205,
+      "tag": "0014_health_snapshot_covering_indexes",
+      "breakpoints": true
     }
   ]
 }

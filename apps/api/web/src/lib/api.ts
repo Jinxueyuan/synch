@@ -1,3 +1,4 @@
+import { localizeBackendErrorCode } from "./error-messages";
 import { getLocale } from "./i18n";
 import { signIn } from "./navigation";
 
@@ -18,7 +19,7 @@ export class ApiError extends Error {
     super(message);
   }
 }
-export async function readJson(response: Response): Promise<unknown> {
+async function readJson(response: Response): Promise<unknown> {
   try {
     return await response.json();
   } catch {
@@ -28,25 +29,42 @@ export async function readJson(response: Response): Promise<unknown> {
 function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
+
+function errorCode(value: unknown): string | undefined {
+  return typeof value === "string" ? value.trim() || undefined : undefined;
+}
+
 export function responseError(
   value: unknown,
   fallback: string,
   status: number,
 ): ApiError {
   if (!record(value)) return new ApiError(fallback, status);
-  const candidates = [
-    value.message,
-    value.error_description,
-    record(value.error) ? value.error.message : value.error,
-  ];
-  const message = candidates.find((item) => typeof item === "string" && item);
-  return new ApiError(
-    typeof message === "string" ? message : fallback,
-    status,
-    typeof value.code === "string" ? value.code : undefined,
-  );
+  const nested = record(value.error) ? value.error : undefined;
+  const message = [value.message, value.error_description, nested?.message ?? value.error]
+    .find((item): item is string => typeof item === "string" && item.length > 0);
+  const code = errorCode(value.code) ?? errorCode(nested?.code ?? value.error);
+  return new ApiError(message ?? fallback, status, code);
 }
-export function errorMessage(error: unknown, fallback: string): string {
+
+function currentLocale(locale?: string): string {
+  if (locale) return locale;
+  try {
+    return getLocale();
+  } catch {
+    return "en";
+  }
+}
+
+export function errorMessage(
+  error: unknown,
+  fallback: string,
+  locale?: string,
+): string {
+  const code = record(error) ? errorCode(error.code) : undefined;
+  if (code) {
+    return localizeBackendErrorCode(code, currentLocale(locale));
+  }
   return error instanceof Error ? error.message : fallback;
 }
 export async function request<T>(
@@ -56,6 +74,7 @@ export async function request<T>(
     body?: unknown;
     fallback: string;
     redirectUnauthorized?: boolean;
+    expectedStatus?: number;
     signal?: AbortSignal;
   },
 ): Promise<T> {
@@ -71,7 +90,8 @@ export async function request<T>(
         }),
   });
   const value = await readJson(response);
-  if (!response.ok) {
+  options.signal?.throwIfAborted();
+  if (!response.ok || (options.expectedStatus !== undefined && response.status !== options.expectedStatus)) {
     if (response.status === 401 && options.redirectUnauthorized !== false)
       signIn(getLocale());
     throw responseError(value, options.fallback, response.status);
@@ -83,7 +103,7 @@ export async function getSession(
   signal?: AbortSignal,
 ): Promise<Session | null> {
   try {
-    return await request<Session | null>("/api/auth/get-session", {
+    return await request<Session | null>("/v1/auth/get-session", {
       fallback,
       signal,
       redirectUnauthorized: false,
@@ -95,5 +115,5 @@ export async function getSession(
   }
 }
 export function signOut(fallback: string): Promise<unknown> {
-  return request("/api/auth/sign-out", { method: "POST", body: {}, fallback });
+  return request("/v1/auth/sign-out", { method: "POST", body: {}, fallback });
 }

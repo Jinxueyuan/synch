@@ -1,24 +1,21 @@
 import { env } from "cloudflare:workers";
 import { describe, expect, it, vi } from "vitest";
 
-import { createDb } from "../../src/db/client";
-import { getSubscriptionPlanPolicy } from "../../src/subscription/domain/policy";
-import { FREE_VAULT_INACTIVITY_DELETE_AFTER_MS } from "../../src/vault/domain/policy";
-import { VaultPurgeConsumer } from "../../src/vault/adapters/inbound/queue/purge-consumer";
-import { VaultRetentionEmailConsumer } from "../../src/vault/adapters/inbound/queue/retention-email-consumer";
-import {
-	CloudflareVaultPurgeQueue,
-} from "../../src/vault/adapters/outbound/purge-queue";
-import type { VaultPurgeMessage, VaultRetentionEmailMessage } from "../../src/vault/application";
+import { createDb } from "../../src/deploy/runtimes/cloudflare/app-db";
+import { getSubscriptionPlanPolicy } from "../../src/server/modules/subscription/policy";
+import { FREE_VAULT_INACTIVITY_DELETE_AFTER_MS } from "../../src/server/modules/vault/policy";
+import { createPurgeJobStore } from "../../src/server/modules/vault/storage/purge-jobs";
+import { VaultRetentionEmailConsumer } from "../../src/server/modules/vault/retention/consumer";
+import type { VaultRetentionEmailMessage } from "../../src/server/modules/vault";
 import {
 	RunVaultRetentionService,
 	VaultPurgeService,
-} from "../../src/vault/application/services/vault-lifecycle-service";
+} from "../../src/server/modules/vault";
 import {
 	CloudflareVaultRetentionEmailQueue,
-} from "../../src/vault/adapters/outbound/retention-queue";
-import { DrizzleVaultStore } from "../../src/vault/adapters/outbound/drizzle-vault-store";
-import { EmailRetentionNotificationSender } from "../../src/vault/adapters/outbound/email-retention-notification-sender";
+} from "../../src/deploy/runtimes/cloudflare/retention-queue";
+import { createVaultStore } from "../../src/server/modules/vault/storage";
+import { EmailRetentionNotificationSender } from "../../src/server/modules/vault/retention/email";
 import { signUpAndCreateVault } from "../helpers/api";
 
 /**
@@ -38,13 +35,13 @@ function recordingQueue<T>(): { sent: T[]; queue: Queue<T> } {
 }
 
 function freeRetentionService(
-	repository: DrizzleVaultStore,
-	purgeQueue: CloudflareVaultPurgeQueue,
+	repository: ReturnType<typeof createVaultStore>,
+	purge: Pick<VaultPurgeService, "attempt">,
 ) {
 	return new RunVaultRetentionService(
 		repository,
 		{ readOrganizationPolicy: async () => getSubscriptionPlanPolicy("free") },
-		purgeQueue,
+		purge,
 	);
 }
 
@@ -64,47 +61,13 @@ describe("vault inactivity retention integration", () => {
 		const now = Date.now();
 		await backdateVault(fixture.vaultId, now - FREE_VAULT_INACTIVITY_DELETE_AFTER_MS);
 
-		const repository = new DrizzleVaultStore(createDb(env.DB));
-		const purges = recordingQueue<VaultPurgeMessage>();
-		await freeRetentionService(
-			repository,
-			new CloudflareVaultPurgeQueue(purges.queue),
-		).run(now);
-
-		expect(purges.sent).toEqual([
-			{
-				type: "vault_purge",
-				reason: "inactivity",
-				vaultId: fixture.vaultId,
-				notice: {
-					vaultName: "Inactive free vault",
-					ownerEmail: fixture.email,
-					lastCommitAt: null,
-				},
-			},
-		]);
-
-		// The vault is claimed before the purge runs, so it is already invisible
-		// to the sync token path that gates new commits.
-		const claimed = await env.DB.prepare(
-			"SELECT deleted_at, purge_status FROM vault WHERE id = ?",
-		)
-			.bind(fixture.vaultId)
-			.first<{ deleted_at: number; purge_status: string }>();
-		expect(claimed?.purge_status).toBe("queued");
-		expect(claimed?.deleted_at).toBeGreaterThan(0);
-
+		const repository = createVaultStore(createDb(env.DB));
 		const notices = recordingQueue<VaultRetentionEmailMessage>();
-		const purgeConsumer = new VaultPurgeConsumer(
-			new VaultPurgeService(repository, {
-				purgeVault: vi.fn(async () => {}),
-			}),
-			new CloudflareVaultRetentionEmailQueue(notices.queue),
-		);
-		const purgeMessage = queueMessage(purges.sent[0]);
-		await purgeConsumer.handleMessage(purgeMessage as never);
-
-		expect(purgeMessage.ack).toHaveBeenCalledOnce();
+		const jobs = createPurgeJobStore(createDb(env.DB));
+		const purgeVault = vi.fn(async () => {});
+		const worker = new VaultPurgeService(jobs, { purgeVault }, new CloudflareVaultRetentionEmailQueue(notices.queue));
+		await freeRetentionService(repository, worker).run(now);
+		expect(purgeVault).toHaveBeenCalledWith(fixture.vaultId);
 		const purged = await env.DB.prepare("SELECT id FROM vault WHERE id = ?")
 			.bind(fixture.vaultId)
 			.first();
@@ -141,14 +104,8 @@ describe("vault inactivity retention integration", () => {
 			.bind(fixture.vaultId, now, now, now, now)
 			.run();
 
-		const repository = new DrizzleVaultStore(createDb(env.DB));
-		const purges = recordingQueue<VaultPurgeMessage>();
-		await freeRetentionService(
-			repository,
-			new CloudflareVaultPurgeQueue(purges.queue),
-		).run(now);
-
-		expect(purges.sent).toEqual([]);
+		const repository = createVaultStore(createDb(env.DB));
+		await freeRetentionService(repository, { attempt: vi.fn() }).run(now);
 		const kept = await env.DB.prepare("SELECT deleted_at FROM vault WHERE id = ?")
 			.bind(fixture.vaultId)
 			.first<{ deleted_at: number | null }>();

@@ -6,12 +6,15 @@
     "moduleResolution": "Bundler",
     "jsx": "react-jsx",
     "strict": true,
+    "allowJs": true,
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "isolatedModules": true,
     "resolveJsonModule": true,
     "allowSyntheticDefaultImports": true,
     "skipLibCheck": true,
-    "types": ["vite/client"]
+    "paths": { "@/*": ["./src/*"] },
+    "types": ["vite/client", "bun-types/test"]
   },
   "include": ["src", "vendor/**/*.d.ts"]
 }

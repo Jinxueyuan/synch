@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from "vitest";
-import { ApiRequestError, type HttpResponseLike } from "../http/request";
+import { describe, expect, it, vi } from "bun:test";
+import { ApiRequestError, type HttpResponseLike } from "@synch/sync-transport/http";
 import { OrganizationApiUnavailableError, SharingClient } from "./client";
 
 function setup(responses: HttpResponseLike[]) {
@@ -31,4 +31,16 @@ describe("organization API discovery", () => {
     const client = new SharingClient({ request: async () => { throw new Error("offline"); } }, "https://server.example", "token");
     await expect(client.organizations()).rejects.toThrow("offline");
   });
+});
+
+it("encodes vault and request IDs as separate path segments", async () => {
+  const { client, request } = setup([
+    { status: 200, json: { requests: [] } },
+    { status: 200, json: {} },
+  ]);
+  await client.requests("a/b");
+  await client.getRequest("a/b", "c?#");
+  const url = "https://server.example/v1/vaults/a%2Fb/key-requests";
+  expect(request).toHaveBeenNthCalledWith(1, expect.objectContaining({ url }));
+  expect(request).toHaveBeenNthCalledWith(2, expect.objectContaining({ url: url + "/c%3F%23" }));
 });

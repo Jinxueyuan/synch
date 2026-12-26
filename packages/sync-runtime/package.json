@@ -1,0 +1,29 @@
+{
+  "name": "@synch/sync-runtime",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./content": "./src/content.ts",
+    "./diagnostics": "./src/diagnostics.ts",
+    "./rules": "./src/rules.ts",
+    "./store": "./src/store.ts",
+    "./vault": "./src/vault.ts",
+    "./testing": "./tests/support/index.ts",
+    "./testing/crypto": "./tests/support/crypto.ts",
+    "./testing/integration": "./tests/support/integration.ts"
+  },
+  "scripts": {
+    "test": "bun test --preload ../../scripts/test-setup.mjs --parallel=4 --preload ./tests/setup.ts ./tests",
+    "typecheck": "bun check --noEmit --skipLibCheck false"
+  },
+  "dependencies": {
+    "@synch/sync-transport": "workspace:*",
+    "@synch/vault-crypto": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^25.6.0",
+    "bun-types": "1.5.0"
+  }
+}

@@ -1,42 +1,40 @@
-import {
-  normalizeSyncConflictPolicy,
-  type SyncFileRules,
-  type VaultConfigSyncRules,
-} from "@synch/sync-client/core";
+import { normalizeSyncConflictPolicy, type SyncFileRules, type VaultConfigSyncRules } from "@synch/sync-runtime/rules";
 import type {
   App,
+  ButtonComponent,
   SettingDefinition,
   SettingDefinitionItem,
 } from "obsidian";
 
 import { getServerDeployment } from "../../config";
 import { t } from "../../i18n";
+import { confirmSignOut } from "../modals/confirm-modal";
+import { isBillingManagerRole } from "./format";
+import type { ServerVersionRow } from "./server-version";
 import type { SynchSettingsController } from "./controller";
 import {
   getPluginUpdateRowContent,
   populateAuthenticationSetting,
   populateDeletedFilesSetting,
-  populateExcludedFolderRow,
-  populateExcludedFoldersSetting,
-  populateHiddenFolderRow,
-  populateHiddenFoldersSetting,
+  folderRuleItems,
   populatePluginUpdateSetting,
   populateServerModeSetting,
   populateServerUrlSetting,
   populateStorageStatusSetting,
   populateSubscriptionSetting,
+  populateSyncConflictsSetting,
   populateSyncDiagnosticsSetting,
   populateSyncPausedSetting,
   populateSyncStatusSetting,
   populateVaultConnectSetting,
   addVaultDisconnectButton,
+  populateRemoteVaultSetting,
   populateVaultManageSetting,
+  populateVersionHistorySetting,
   type ApiBaseUrlSettingOptions,
-} from "./sections";
-import type {
-  StorageRowSettingControls,
-  SyncDiagnosticsSettingControls,
-  SyncRowSettingControls,
+  type ConflictRowSettingControls,
+  type StorageRowSettingControls,
+  type SyncRowSettingControls,
 } from "./sections";
 
 type BooleanKeys<T> = Extract<
@@ -54,13 +52,17 @@ export type SynchSettingControlKey =
 
 export interface SynchSettingDefinitionsHost {
   app: App;
+  serverVersion: ServerVersionRow;
   controller: SynchSettingsController;
   showSelfHostedServerUrl: boolean | null;
+  setSignInButton(button: ButtonComponent): void;
   setShowSelfHostedServerUrl(value: boolean): void;
+  isRetryingConnection: boolean;
+  setRetryingConnection(value: boolean): void;
   requestRefresh(): void;
   setSyncRowControls(controls: SyncRowSettingControls | null): void;
   setStorageRowControls(controls: StorageRowSettingControls | null): void;
-  setSyncDiagnosticsControls(controls: SyncDiagnosticsSettingControls | null): void;
+  setConflictRowControls(controls: ConflictRowSettingControls | null): void;
 }
 
 /**
@@ -82,15 +84,19 @@ export function buildSynchSettingDefinitions(
 ): SettingDefinitionItem<SynchSettingControlKey>[] {
   const { controller } = host;
   const authReadiness = controller.getAuthReadiness();
+  if (authReadiness.state === "checking") {
+    return [{ name: t("authentication"), desc: t("loading") }];
+  }
+
   const hasAuthenticatedSession = controller.hasAuthenticatedSession();
   const hasConnectedRemoteVault = controller.hasConnectedRemoteVault();
+  const apiBaseUrl = controller.getApiBaseUrl();
   const isOfficialCloud =
-    getServerDeployment(controller.getApiBaseUrl()) === "official_cloud";
+    getServerDeployment(apiBaseUrl) === "official_cloud";
   const isDeviceLoginInProgress = controller.isDeviceLoginInProgress();
   const serverCompatibility = controller.getServerCompatibilityStatus();
-  const syncBlocked =
-    serverCompatibility.state === "update_required" ||
-    serverCompatibility.state === "incompatible";
+  const syncBlocked = serverCompatibility.state !== "idle" &&
+    serverCompatibility.state !== "server_update_recommended";
   const requestRefresh = (): void => host.requestRefresh();
 
   // Kick off the update check here, not in the update row's render callback:
@@ -101,13 +107,7 @@ export function buildSynchSettingDefinitions(
   void controller.ensureCommunityPluginUpdateCheck();
 
   if (authReadiness.state === "pending_network") {
-    return [
-      ...pluginUpdateDefinitions(host),
-      {
-        name: t("network.required"),
-        desc: t("network.requiredDesc"),
-      },
-    ];
+    return buildPendingNetworkDefinitions(host, apiBaseUrl, isOfficialCloud);
   }
 
   const definitions: SettingDefinitionItem<SynchSettingControlKey>[] = [
@@ -135,29 +135,22 @@ export function buildSynchSettingDefinitions(
           render: (setting) => {
             populateAuthenticationSetting(
               setting,
+              host.app,
               controller,
               isDeviceLoginInProgress,
               requestRefresh,
+              (button) => host.setSignInButton(button),
             );
           },
         },
       ],
     });
 
-    const serverItems: SettingDefinition<SynchSettingControlKey>[] = [
-      {
-        name: t("server.mode"),
-        render: (setting) => {
-          populateServerModeSetting(setting, controller, apiBaseUrlOptions);
-        },
-      },
-    ];
-    if (apiBaseUrlOptions.showSelfHostedServerUrl) {
+    const serverItems = serverControls(controller, apiBaseUrlOptions);
+    if (!isOfficialCloud) {
       serverItems.push({
-        name: t("server.url"),
-        render: (setting) => {
-          populateServerUrlSetting(setting, controller, apiBaseUrlOptions);
-        },
+        name: t("server.version"),
+        render: (setting) => host.serverVersion.render(setting, apiBaseUrl),
       });
     }
     definitions.push({
@@ -165,18 +158,27 @@ export function buildSynchSettingDefinitions(
       heading: t("server.heading"),
       items: serverItems,
     });
+    definitions.push(...diagnosticsDefinitions(host));
     return definitions;
   }
 
   if (syncBlocked) {
-    const compatibilityMessage = serverCompatibility.message;
+    const compatibilityMessage = serverCompatibility.state === "server_update_required"
+      ? t("sync.localEditsPreserved")
+      : serverCompatibility.message;
     definitions.push({
       name: t("sync.paused"),
       aliases: hasConnectedRemoteVault ? [t("sync.disconnect"), t("vault.disconnect")] : [],
       render: (setting) => {
         populateSyncPausedSetting(setting, compatibilityMessage);
         if (hasConnectedRemoteVault) {
-          addVaultDisconnectButton(setting, controller, requestRefresh);
+          void controller.ensureVaultSettings();
+          if (serverCompatibility.state === "sync_unavailable") {
+            setting.addButton(button => button
+              .setButtonText(t("plugin.retryServer"))
+              .onClick(() => controller.syncNow()));
+          }
+          addVaultDisconnectButton(setting, host.app, controller, requestRefresh);
         }
       },
     });
@@ -191,9 +193,14 @@ export function buildSynchSettingDefinitions(
   } else {
     definitions.push({
       name: t("sync.label"),
-      aliases: [t("sync.start"), t("sync.stop"), t("sync.now"), t("sync.disconnect"), t("vault.disconnect")],
+      aliases: [
+        t("sync.start"),
+        t("sync.stop"),
+        t("sync.now"),
+        t("plugin.retryServer"),
+      ],
       render: (setting) => {
-        addVaultDisconnectButton(setting, controller, requestRefresh);
+        void controller.ensureVaultSettings();
         host.setSyncRowControls(populateSyncStatusSetting(setting, controller));
       },
     });
@@ -207,26 +214,42 @@ export function buildSynchSettingDefinitions(
     });
   }
 
-  // Onboarding follows the current connection state, including after disconnect.
-  if (!hasConnectedRemoteVault) {
+  if (!isOfficialCloud) {
+    const description = t("server.currentSignedInDesc", { url: apiBaseUrl });
     definitions.push({
-      name: t("authentication"),
-      render: (setting) => {
-        populateAuthenticationSetting(
-          setting,
-          controller,
-          isDeviceLoginInProgress,
-          requestRefresh,
-        );
-      },
+      name: t("server.current"),
+      aliases: [t("server.version")],
+      render: (setting) => host.serverVersion.render(setting, apiBaseUrl, description),
     });
-    return definitions;
   }
 
-  void controller.ensureOrganizationRoleCheck();
   const organizationRole = controller.getOrganizationRole();
+  const isBillingManager = isBillingManagerRole(organizationRole);
+  const showSubscription = isOfficialCloud &&
+    (isBillingManager || (!hasConnectedRemoteVault && organizationRole === null));
+  const authentication: SettingDefinition<SynchSettingControlKey> = {
+    name: t("authentication"),
+    aliases: [t("auth.signOut")],
+    render: (setting) => {
+      populateAuthenticationSetting(setting, host.app, controller, isDeviceLoginInProgress, requestRefresh);
+    },
+  };
 
-  if (isOfficialCloud && organizationRole === "owner") {
+  if (hasConnectedRemoteVault) {
+    definitions.push({
+      type: "group",
+      heading: t("account"),
+      items: [
+        authentication,
+        {
+          name: t("vault.remote"),
+          aliases: [t("sync.disconnect"), t("vault.disconnect")],
+          render: (setting) => populateRemoteVaultSetting(setting, host.app, controller, requestRefresh),
+        },
+      ],
+    });
+  }
+  if (showSubscription) {
     definitions.push({
       name: t("subscription.label"),
       render: (setting) => {
@@ -235,34 +258,42 @@ export function buildSynchSettingDefinitions(
       },
     });
   }
+  if (!hasConnectedRemoteVault) {
+    definitions.push(authentication, ...diagnosticsDefinitions(host));
+    return definitions;
+  }
 
   // Older self-hosted servers lack organization discovery but still support
   // vault management. Keep that capability separate from a verified role.
   const legacyVaultManagement =
     !isOfficialCloud && controller.isOrganizationRoleApiUnavailable();
-  if (organizationRole === "owner" || organizationRole === "admin" || legacyVaultManagement) {
+  if (isBillingManager || legacyVaultManagement) {
     definitions.push({
       name: t("vault.manage"),
       desc: t("vault.manageDesc"),
       render: (setting) => {
-        // Admins still need the plan status to show the sharing action.
-        if (isOfficialCloud && organizationRole === "admin") {
-          void controller.ensureSubscriptionStatusCheck();
-        }
         populateVaultManageSetting(setting, controller);
       },
     });
   }
 
-  if (hasConnectedRemoteVault) {
-    definitions.push({
+  definitions.push(
+    {
+      name: t("conflict.header"),
+      aliases: [t("conflict.openPane")],
+      render: (setting) => host.setConflictRowControls(populateSyncConflictsSetting(setting, controller)),
+    },
+    {
+      name: t("version.header"),
+      aliases: [t("vault.openVersionHistory")],
+      render: (setting) => populateVersionHistorySetting(setting, controller),
+    },
+    {
       name: t("deleted.header"),
       aliases: [t("vault.viewDeletedFiles")],
-      render: (setting) => {
-        populateDeletedFilesSetting(setting, host.app, controller, requestRefresh);
-      },
-    });
-  }
+      render: (setting) => populateDeletedFilesSetting(setting, host.app, controller, requestRefresh),
+    },
+  );
 
   definitions.push({
     type: "group",
@@ -270,7 +301,7 @@ export function buildSynchSettingDefinitions(
     items: buildFileSyncItems(host),
   });
 
-  if (hasConnectedRemoteVault && !syncBlocked) {
+  if (!syncBlocked) {
     definitions.push({
       name: t("sync.frequency"),
       desc: t("sync.frequencyDesc"),
@@ -294,14 +325,7 @@ export function buildSynchSettingDefinitions(
     });
   }
 
-  definitions.push({
-    name: t("diagnostics.header"),
-    render: (setting) => {
-      host.setSyncDiagnosticsControls(
-        populateSyncDiagnosticsSetting(setting, host.app, controller),
-      );
-    },
-  });
+  definitions.push(...diagnosticsDefinitions(host));
 
   return definitions;
 }
@@ -380,52 +404,19 @@ function buildFileSyncItems(
       t("fileSync.otherDesc"),
       "includeOtherFiles",
     ),
-    {
-      name: t("excluded.header"),
-      render: (setting) => {
-        populateExcludedFoldersSetting(
-          setting,
-          host.app,
-          controller,
-          requestRefresh,
-          fileRules,
-        );
-      },
-    },
+    ...folderRuleItems(host.app, requestRefresh, {
+      prefix: "excluded",
+      folders: fileRules.excludedFolders,
+      load: () => controller.listSelectableExcludedFolderPaths(),
+      update: paths => controller.updateExcludedFolders(paths),
+    }),
+    ...folderRuleItems(host.app, requestRefresh, {
+      prefix: "hiddenFolders",
+      folders: fileRules.includedHiddenFolders,
+      load: () => controller.listSelectableIncludedHiddenFolderPaths(),
+      update: paths => controller.updateIncludedHiddenFolders(paths),
+    }),
   ];
-
-  for (const folder of fileRules.excludedFolders) {
-    items.push({
-      name: folder,
-      searchable: false,
-      render: (setting) => {
-        populateExcludedFolderRow(setting, controller, requestRefresh, fileRules, folder);
-      },
-    });
-  }
-
-  items.push({
-    name: t("hiddenFolders.header"),
-    render: (setting) => {
-      populateHiddenFoldersSetting(
-        setting,
-        host.app,
-        controller,
-        requestRefresh,
-        fileRules,
-      );
-    },
-  });
-
-  for (const folder of fileRules.includedHiddenFolders) {
-    items.push({
-      name: folder,
-      searchable: false,
-      render: (setting) => {
-        populateHiddenFolderRow(setting, controller, requestRefresh, fileRules, folder);
-      },
-    });
-  }
 
   // Description-only hint row; the no-op render keeps the definition from
   // being filtered out (rows need a name, control, action, or render).
@@ -496,6 +487,120 @@ function buildFileSyncItems(
   }
 
   return items;
+}
+
+function serverControls(
+  controller: SynchSettingsController,
+  options: ApiBaseUrlSettingOptions,
+): SettingDefinition<SynchSettingControlKey>[] {
+  const items: SettingDefinition<SynchSettingControlKey>[] = [
+    {
+      name: t("server.mode"),
+      render: (setting) => populateServerModeSetting(setting, controller, options),
+    },
+  ];
+  if (options.showSelfHostedServerUrl) {
+    items.push({
+      name: t("server.url"),
+      render: (setting) => populateServerUrlSetting(setting, controller, options),
+    });
+  }
+  return items;
+}
+
+function buildPendingNetworkDefinitions(
+  host: SynchSettingDefinitionsHost,
+  apiBaseUrl: string,
+  isOfficialCloud: boolean,
+): SettingDefinitionItem<SynchSettingControlKey>[] {
+  const { controller } = host;
+  const signOut: SettingDefinition<SynchSettingControlKey> = {
+    name: isOfficialCloud ? t("account") : t("server.current"),
+    desc: isOfficialCloud ? "" : t("server.currentSignedInDesc", { url: apiBaseUrl }),
+    render: (setting) => {
+      setting.addButton((button) =>
+        button.setButtonText(t("auth.signOut")).setDestructive().onClick(async () => {
+          if (!(await confirmSignOut(host.app))) return;
+          button.setDisabled(true);
+          try {
+            await controller.signOutDevice();
+          } finally {
+            host.requestRefresh();
+          }
+        }),
+      );
+    },
+  };
+
+  const accountOrServer: SettingDefinitionItem<SynchSettingControlKey> = isOfficialCloud
+    ? signOut
+    : {
+        type: "group",
+        heading: t("server.heading"),
+        items: [
+          signOut,
+          ...serverControls(controller, {
+            canChangeApiBaseUrl: false,
+            hasConnectedRemoteVault: false,
+            isDeviceLoginInProgress: false,
+            showSelfHostedServerUrl: true,
+            onShowSelfHostedServerUrlChange: () => {},
+          }),
+        ],
+      };
+
+  return [
+    ...pluginUpdateDefinitions(host),
+    {
+      name: t("network.required"),
+      desc: isOfficialCloud
+        ? t("network.requiredDesc")
+        : t("network.unreachableDesc", { url: apiBaseUrl }),
+      render: (setting) => {
+        setting.addButton((button) => {
+          button
+            .setCta()
+            .setButtonText(
+              host.isRetryingConnection
+                ? t("network.checking")
+                : t("plugin.retryServer"),
+            )
+            .setDisabled(host.isRetryingConnection)
+            .onClick(async () => {
+              if (host.isRetryingConnection) return;
+              host.setRetryingConnection(true);
+              button.setDisabled(true).setButtonText(t("network.checking"));
+              try {
+                await controller.retryConnection();
+              } finally {
+                host.setRetryingConnection(false);
+                host.requestRefresh();
+              }
+            });
+        });
+      },
+    },
+    accountOrServer,
+    ...diagnosticsDefinitions(host),
+  ];
+}
+
+function diagnosticsDefinitions(
+  host: SynchSettingDefinitionsHost,
+): SettingDefinitionItem<SynchSettingControlKey>[] {
+  return [
+    {
+      type: "group",
+      heading: t("diagnostics.groupHeading"),
+      items: [
+        {
+          name: t("diagnostics.header"),
+          render: (setting) =>
+            populateSyncDiagnosticsSetting(setting, host.app, host.controller),
+        },
+      ],
+    },
+  ];
 }
 
 /**
