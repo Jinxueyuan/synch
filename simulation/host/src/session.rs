@@ -11,16 +11,22 @@ use std::{
     cell::{Cell, RefCell},
     rc::Rc,
 };
+use sync_protocol::realtime::NegotiatedSession;
+#[cfg(not(synch_legacy_direction))]
+pub(crate) use sync_resources::transfer::Direction;
+#[cfg(synch_legacy_direction)]
+pub(crate) type Direction = bool;
 use sync_runtime::{
     SyncRuntime,
-    application::{self, ApplicationHost, Handshake, SessionHost, TransferHost, activity, blocks},
-    operations::{FileOperation, FileSelection},
-    realtime::NegotiatedSession,
-    scheduler::{
+    driver::{
         self, Tick, Timer,
         connection::{self, Host, Lifetimes},
         errors::{self, FailureHost},
     },
+    ports::TransferHost,
+    runtime::{self, ApplicationHost, Handshake, SessionHost, activity},
+    session::{FileOperation, FileSelection},
+    transfer::v3 as blocks,
 };
 
 #[cfg(feature = "correctness")]
@@ -59,6 +65,7 @@ pub(crate) struct Session {
     #[cfg(feature = "correctness")]
     pub prefer_remote: Cell<bool>,
     pub watching: Cell<bool>,
+    pub startup_scan: Cell<bool>,
     links: Lifetimes<Socket, Cancellation>,
     pub(crate) timers: timers::Timers,
     #[cfg(feature = "correctness")]
@@ -67,10 +74,10 @@ pub(crate) struct Session {
 }
 
 impl Session {
-    pub fn new(file_rules: sync_runtime::rules::FileRules) -> Self {
+    pub fn new(file_rules: sync_rules::FileRules) -> Self {
         Self {
             engine: Default::default(),
-            selection: Rc::new(FileSelection::new(sync_runtime::rules::PathRules {
+            selection: Rc::new(FileSelection::new(sync_rules::PathRules {
                 config_dir: ".obsidian".into(),
                 file_rules,
                 vault_config_rules: Default::default(),
@@ -78,6 +85,7 @@ impl Session {
             #[cfg(feature = "correctness")]
             prefer_remote: Cell::new(false),
             watching: Cell::new(false),
+            startup_scan: Cell::new(false),
             links: Default::default(),
             timers: Default::default(),
             #[cfg(feature = "correctness")]
@@ -124,11 +132,6 @@ impl Device {
         Ok(())
     }
 
-    pub async fn drain(&self, upload: bool) -> Result<()> {
-        self.transfer(if upload { Request::Push } else { Request::Pull })
-            .await
-    }
-
     pub fn transfer(&self, request: Request) -> impl Future<Output = Result<()>> + '_ {
         Box::pin(async move {
             #[cfg(feature = "correctness")]
@@ -156,6 +159,9 @@ impl Device {
             Request::StartWatching => {
                 if !self.session.watching.get() || !engine.active() {
                     // Seeding may have left a transfer-only connection open.
+                    #[cfg(not(synch_legacy_direction))]
+                    engine.stop_auto_sync(self, runtime::StopScope::All)?;
+                    #[cfg(synch_legacy_direction)]
                     engine.stop_auto_sync(self, true)?;
                     engine.start_watching(self).await?;
                 }
@@ -178,13 +184,25 @@ impl Device {
                 result?.complete
             }
             Request::Push | Request::Pull => {
+                // Directional test requests bypass the application startup scan.
+                // Rebuild unsent edits from disk before the first transfer.
+                if self.session.startup_scan.get() {
+                    sync_runtime::session::queue_scan(self.clone())?.await?;
+                    self.session.startup_scan.set(false);
+                }
                 self.fire_timer(Timer::SyncRetry).await?;
                 self.check_failure()?;
                 let mut host = self.clone();
                 host.directional = true;
-                engine
-                    .schedule_transfer(&host, matches!(request, Request::Push))
-                    .await?;
+                #[cfg(not(synch_legacy_direction))]
+                let direction = if matches!(request, Request::Push) {
+                    Direction::Upload
+                } else {
+                    Direction::Download
+                };
+                #[cfg(synch_legacy_direction)]
+                let direction = matches!(request, Request::Push);
+                engine.schedule_transfer(&host, direction).await?;
                 true
             }
         };
@@ -335,9 +353,9 @@ impl Host for Device {
     }
 }
 
-impl scheduler::Control for Device {
+impl driver::Control for Device {
     #[cfg(feature = "correctness")]
-    fn planned_turn(&self, turn: scheduler::trace::Turn<'_>) {
+    fn planned_turn(&self, turn: driver::trace::Turn<'_>) {
         self.clock.planned_turn(turn);
     }
     type Error = Error;
@@ -366,10 +384,7 @@ impl scheduler::Control for Device {
     fn scan_error(&self, _: Error) {
         unreachable!("polling disabled")
     }
-}
-
-impl scheduler::Runtime for Device {
-    fn retry(&self, _retry: scheduler::Retry) -> Result<()> {
+    fn retry(&self, _retry: driver::Retry) -> Result<()> {
         #[cfg(feature = "correctness")]
         self.clock.event(|peer| Event::Retry {
             peer,
@@ -384,6 +399,7 @@ impl FailureHost<Error> for Device {
     fn classify(&self, error: &Error) -> Result<Option<errors::Kind>> {
         Ok(errors::ErrorFacts {
             code: error.code().map(str::to_owned),
+            realtime: matches!(error, Error::Rejected(_)),
             ..Default::default()
         }
         .classify())
@@ -422,10 +438,10 @@ impl ApplicationHost<Socket> for Device {
     fn can_sync(&self) -> bool {
         !self.session.engine.disposed()
     }
-    fn scan_io(&self) -> impl sync_runtime::operations::ScanHost<Error = Error> + '_ {
+    fn scan_io(&self) -> impl sync_runtime::session::ScanHost<Error = Error> + '_ {
         self.clone()
     }
-    fn report(&self, _event: application::Event<'_>) -> Result<()> {
+    fn report(&self, _event: runtime::Event<'_>) -> Result<()> {
         #[cfg(feature = "correctness")]
         self.clock.event(|peer| Event::sync(peer, _event));
         Ok(())
@@ -461,15 +477,15 @@ impl TransferHost for Device {
         "Unresolved stale revision".into()
     }
 }
-impl application::LegacyTransfers for Device {}
+impl sync_runtime::transfer::v2::LegacyTransfers for Device {}
 impl blocks::Session for Device {
     async fn open_block(
         &self,
         socket: Socket,
         policy: FileOperation<Device>,
-        _: bool,
+        _: Direction,
     ) -> Result<(sync_content::v3::Id, impl blocks::Host<Error = Error>)> {
-        connection::Socket::require_protocol(&socket, sync_runtime::realtime::SyncProtocol::V3)?;
+        connection::Socket::require_protocol(&socket, sync_protocol::realtime::SyncProtocol::V3)?;
         Ok((vault_id(), self.on_socket(socket, policy)))
     }
 }

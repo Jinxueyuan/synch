@@ -1,12 +1,12 @@
 mod encrypted;
 use super::*;
-use crate::realtime::V2Request;
 use futures_util::FutureExt;
 use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
+use sync_protocol::realtime::V2Request;
 
 fn scope() -> History<String> {
-    History::new(crate::scheduler::Scheduler::default().watch_store(), |s| {
+    History::new(crate::driver::Scheduler::default().watch_store(), |s| {
         s.into()
     })
 }
@@ -75,8 +75,8 @@ impl Errors for Host {
     }
 }
 impl Transport for Host {
-    fn protocol(&self) -> std::result::Result<crate::realtime::SyncProtocol, String> {
-        Ok(crate::realtime::SyncProtocol::V2)
+    fn protocol(&self) -> std::result::Result<sync_protocol::realtime::SyncProtocol, String> {
+        Ok(sync_protocol::realtime::SyncProtocol::V2)
     }
     type Value = serde_json::Value;
     fn decode<T: serde::de::DeserializeOwned>(value: Self::Value) -> Result<T, String> {
@@ -557,7 +557,7 @@ fn purge_checks_the_reply_in_the_history_session() {
 
 #[test]
 fn replacement_between_pages_stops_before_the_next_request_or_restore() {
-    let ops = crate::operations::Operations::default();
+    let ops = crate::session::SessionState::default();
     let history_scope = History::new(ops.scheduler.watch_store(), Host::invalid);
     let host = Host::default();
     host.pages
@@ -570,7 +570,7 @@ fn replacement_between_pages_stops_before_the_next_request_or_restore() {
     host.reply.open();
     assert_eq!(
         work.now_or_never().unwrap().err().as_deref(),
-        Some(crate::scheduler::SESSION_STORE_CHANGED)
+        Some(crate::driver::SESSION_STORE_CHANGED)
     );
     assert_eq!(host.cursors.borrow().len(), 1);
     assert_eq!(host.submissions.get(), 0);
@@ -581,7 +581,7 @@ fn replacement_between_pages_stops_before_the_next_request_or_restore() {
 fn late_ambiguous_replies_never_start_recovery_and_transport_errors_keep_priority() {
     for isolated in [false, true] {
         for rejected in [false, true] {
-            let ops = crate::operations::Operations::default();
+            let ops = crate::session::SessionState::default();
             let history = History::new(ops.scheduler.watch_store(), Host::invalid);
             let host = Host::default();
             host.isolated.set(isolated);
@@ -599,7 +599,7 @@ fn late_ambiguous_replies_never_start_recovery_and_transport_errors_keep_priorit
             let expected = if rejected {
                 "transport failed"
             } else {
-                crate::scheduler::SESSION_STORE_CHANGED
+                crate::driver::SESSION_STORE_CHANGED
             };
             assert_eq!(work.now_or_never().unwrap().unwrap_err(), expected);
             assert_eq!(
@@ -616,7 +616,7 @@ fn late_ambiguous_replies_never_start_recovery_and_transport_errors_keep_priorit
 
 #[test]
 fn stale_trash_actions_do_not_open_a_session() {
-    let ops = crate::operations::Operations::default();
+    let ops = crate::session::SessionState::default();
     let stale = History::new(ops.scheduler.watch_store(), Host::invalid);
     let sessions = TestSessions::default();
     ops.change_store();
@@ -626,7 +626,7 @@ fn stale_trash_actions_do_not_open_a_session() {
         .unwrap();
     assert_eq!(
         purge.err().as_deref(),
-        Some(crate::scheduler::SESSION_STORE_CHANGED)
+        Some(crate::driver::SESSION_STORE_CHANGED)
     );
     let listing = stale
         .list_deleted(&Host::default(), &sessions, None, 1)
@@ -634,17 +634,17 @@ fn stale_trash_actions_do_not_open_a_session() {
         .unwrap();
     assert_eq!(
         listing.err().as_deref(),
-        Some(crate::scheduler::SESSION_STORE_CHANGED)
+        Some(crate::driver::SESSION_STORE_CHANGED)
     );
     assert_eq!(sessions.opened.get(), 0);
 }
 
 #[test]
 fn disposal_during_entry_lookup_rejects_history_before_opening_a_session() {
-    use crate::operations::FileHost;
+    use crate::session::FileHost;
     let (device, _) = crate::test_support::sync::pair();
     let sessions = &device;
-    let ops = sessions.operations();
+    let ops = sessions.session_state();
     let history = History::new(ops.scheduler.watch_store(), Host::invalid);
     let local = Host::default();
     local.lookup.close();

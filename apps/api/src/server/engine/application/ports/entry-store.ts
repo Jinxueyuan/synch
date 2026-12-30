@@ -50,5 +50,5 @@ export interface EntryVersionStore {
 	countEntryVersions(entryId: string, now: number): number;
 	/** Manual purge must release blob references in the same transaction first. */
 	deleteEntryVersions(entryId: string): void;
-	expireEntryVersions(now: number, limit?: number): void;
+	expireEntryVersions(cutoff: number, limit?: number, retiredAt?: number): void;
 }

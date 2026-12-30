@@ -15,7 +15,7 @@ impl World {
         Self::with_rules(
             2,
             |ready| ready[0],
-            sync_runtime::rules::FileRules {
+            sync_rules::FileRules {
                 include_other_files: true,
                 ..Default::default()
             },
@@ -76,7 +76,7 @@ impl World {
             || row.base_deleted != path.is_none()
             || row.base_path != row.remote_path
             || row.base_hash != row.remote_hash
-            || row.dirty
+            || row.is_dirty()
             || row.has_pending()
             || row.local_path_key.as_deref() != path
             || path.is_some_and(|p| row.base_path.as_deref() != Some(p))
@@ -88,17 +88,16 @@ impl World {
 
     /// The file must be a new, editable draft before any push can convert
     /// an old mutation or repair an interrupted upload.
-    pub fn expect_new_draft(&self, peer: usize, path: &str, id: &str) -> Result<()> {
+    pub fn new_draft_id(&self, peer: usize, path: &str) -> Result<String> {
         let device = self.devices.get(peer).ok_or("unknown peer")?;
         let state = device.store.local_state(path).ok_or("Missing draft")?;
-        if state.entry_id != id
-            || state.base.revision != 0
+        if state.base.revision != 0
             || state.dirty.is_none()
             || !state.editable_v3(sync_runtime::VAULT_KEY_VERSION)
         {
             return Err(format!("Expected a new editable draft at {path}").into());
         }
-        Ok(())
+        Ok(state.entry_id)
     }
 
     /// Scan and sync only this device, leaving the others disconnected.

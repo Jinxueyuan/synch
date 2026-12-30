@@ -22,12 +22,8 @@ pub use sync_simulation_host::Fault;
 #[cfg(test)]
 mod occupied_move;
 #[cfg(test)]
-mod receipts;
-#[cfg(test)]
 mod replacement;
 mod replicas;
-#[cfg(test)]
-mod retirement;
 #[cfg(test)]
 mod scans;
 #[cfg(test)]
@@ -39,9 +35,9 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use sync_runtime::local::events::Change;
 pub use sync_simulation_host::control::{LegacyFile, Request};
-use sync_simulation_host::replay::events::Recording;
 use sync_simulation_host::{
     Config, Device, Environment, Error, Link, RemoteKind, Result, Simulation, control::Clock,
+    replay::events::Recording,
 };
 use sync_vault_io::Writer;
 pub use timeline::{Activity, Event, Step};
@@ -60,12 +56,12 @@ impl World {
     fn with_rules(
         peers: usize,
         choose: impl FnMut(&[u64]) -> u64 + 'static,
-        file_rules: sync_runtime::rules::FileRules,
+        file_rules: sync_rules::FileRules,
     ) -> Result<Self> {
         Self::with_config(peers, choose, Self::defaults(file_rules))
     }
 
-    fn defaults(file_rules: sync_runtime::rules::FileRules) -> Config {
+    fn defaults(file_rules: sync_rules::FileRules) -> Config {
         Config {
             environment: Environment {
                 rtt_ms: 1.,

@@ -13,7 +13,7 @@ export async function waitForAutomaticSync(
     for (const device of devices) {
       const cursor = await device.store.getCursor();
       const pending = await device.runtime.hasPendingMutations();
-      if (cursor !== target || pending || device.runtime.hasInFlightSyncWork()) {
+      if (cursor !== target || pending || device.runtime.hasInFlightSync()) {
         throw new Error(`${device.name}: expected idle at cursor ${target}, observed ${cursor}, pending=${pending}`);
       }
     }
@@ -46,7 +46,7 @@ async function observe(device: Device) {
   return {
     ...state,
     pending: state.pending || await device.runtime.hasPendingMutations(),
-    inFlight: device.runtime.hasInFlightSyncWork(),
+    inFlight: device.runtime.hasInFlightSync(),
   };
 }
 
@@ -170,10 +170,14 @@ export class SyncWorld {
     throw new Error("Sync failed to converge after reconnecting all devices");
   }
 
+  observe() {
+    return Promise.all(this.devices.map(observe));
+  }
+
   /** Read-only. Check paths, bytes, identity and cursor on every replica. */
   async expectFiles(expected: Files, cursor?: number) {
     const files = new Map(Object.entries(expected).map(([path, bytes]) => [path, Buffer.from(bytes)]));
-    return expectReplicas(await Promise.all(this.devices.map(observe)), files, cursor);
+    return expectReplicas(await this.observe(), files, cursor);
   }
 
   /** A clean device must restore the vault entirely from the server. */

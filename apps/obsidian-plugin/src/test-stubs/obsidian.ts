@@ -258,6 +258,7 @@ export class MockTextComponent {
   inputEl = {
     type: "text",
     value: "",
+    rows: 0,
     autocomplete: "",
     readOnly: false,
     attributes: this.inputAttributes,
@@ -387,6 +388,12 @@ export class MockDropdownComponent {
   options = new Map<string, string>();
   value = "";
   selectEl = new MockElement();
+
+  setDisabled(value: boolean): this {
+    this.selectEl.disabled = value;
+    return this;
+  }
+
   private changeCallback: ((value: string) => void | Promise<void>) | null = null;
 
   addOption(value: string, display: string): this {
@@ -707,6 +714,10 @@ export class Setting {
   }
 
   addText(callback: (text: MockTextComponent) => void): this {
+    return this.addComponent(textComponents, new MockTextComponent(), callback);
+  }
+
+  addTextArea(callback: (text: MockTextComponent) => void): this {
     return this.addComponent(textComponents, new MockTextComponent(), callback);
   }
 

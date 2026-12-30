@@ -1,13 +1,13 @@
 import { envelope } from "../../../../../test/helpers/metadata-envelope";
 import { afterEach, expect, it, vi } from "bun:test";
-import { closeAllTestSqliteCoordinators } from "../../../../../test/helpers/sqlite-coordinator";
-import { author, createGcFixture } from "../../../../../test/helpers/vault-engine";
-import { uploadPlan } from "../../../../../test/helpers/upload-sessions";
-import { sealUpload } from "../../../../../test/helpers/v3-commit";
+import { closeAllTestSqliteCoordinators } from "../../../../../test/helpers/coordinator/sqlite";
+import { author, createGcFixture } from "../../../../../test/helpers/coordinator/vault-engine";
+import { uploadPlan } from "../../../../../test/helpers/coordinator/upload-sessions";
+import { sealUpload } from "../../../../../test/helpers/v3/commit";
 import { testId } from "../../../../../test/helpers/uuid";
 import { transfers } from "../../../db/do";
 import { blobObjectKey } from "../../../platform/blob/object-key";
-import { V3_DELETE_GRACE_MS } from "../../domain/blobs/gc-policy";
+import { V3_DELETE_GRACE_MS } from "../../domain/gc/policy";
 import { READ_LEASE_MS, type ObjectQuery } from "../../domain/transfers/download";
 
 afterEach(closeAllTestSqliteCoordinators);

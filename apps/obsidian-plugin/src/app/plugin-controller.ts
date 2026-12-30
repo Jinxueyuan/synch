@@ -6,12 +6,15 @@ import {
   isReservedSyncPath,
 } from "@synch/sync-runtime/rules";
 import { ObsidianKeyReceiverStore } from "../adapters/key-receiver-storage";
+import { unwrapRemoteVaultKeyWithPassword } from "@synch/vault-crypto";
 import { checkServerHealth } from "../adapters/server-health";
 import { getDefaultApiBaseUrl, parseApiBaseUrlInput } from "../config";
+import type { FileRuleUpdate } from "../settings/store";
 import { SharingModal } from "../ui/sharing/sharing-modal";
+import { IncorrectCurrentPasswordError, openChangeVaultPasswordModal } from "../ui/remote-vault/change-password-modal";
 import { DeletedFilesModal } from "../ui/settings/modals";
 import { SyncLogsModal } from "../ui/settings/sync-logs-modal";
-import type { PresenceSelection, UserVisibleSyncProgress } from "@synch/sync-runtime";
+import type { UserVisibleSyncProgress } from "@synch/sync-runtime";
 import { Notice, type Plugin, TFolder } from "obsidian";
 
 import { ObsidianSyncApplication } from "./sync-application";
@@ -62,15 +65,12 @@ import type {
   SynchStorageDisplayState,
   SynchStorageStatus,
   SynchSubscriptionStatus,
-  SynchSyncLogs,
   SynchSyncState,
   SynchVersionPreview,
 } from "../ui/contracts";
 
 import { ObsidianSyncDiagnostics } from "../adapters/sync-diagnostics";
-import type { SyncFailurePhase } from "@synch/sync-runtime/diagnostics";
-
-import type { PresenceRelay } from "../ui/presence/presence-relay";
+import type { SyncFailurePhase } from "@synch/sync-runtime";
 
 import { getStorageDisplayState as resolveStorageDisplayState } from "../adapters/storage-warning";
 
@@ -79,13 +79,14 @@ const STORAGE_RECHECK_DELAY_MS = 35_000;
 
 export interface SynchPluginControllerDeps {
   plugin: Plugin;
+  diagnostics?: ObsidianSyncDiagnostics;
   refreshUi: () => void;
   emitUiEvent?: (event: SynchUiEvent) => void;
 }
 
 export class SynchPluginController implements SynchSettingsController {
   private readonly plugin = this.deps.plugin;
-  private readonly diagnostics = new ObsidianSyncDiagnostics(this.plugin);
+  private readonly diagnostics = this.deps.diagnostics ?? new ObsidianSyncDiagnostics(this.plugin);
   private storageIssue: { status: SynchStorageStatus | null } | null = null;
   private storageRecheck?: number;
   private changingApiServer = false;
@@ -109,6 +110,7 @@ export class SynchPluginController implements SynchSettingsController {
   });
   private readonly application: ObsidianSyncApplication = new ObsidianSyncApplication({
     plugin: this.plugin,
+    captureRecoveryFailure: () => this.diagnostics.captureRecoveryFailure(),
     notify: (message, timeout) => new Notice(message, timeout),
     pauseRequested: () => this.pauseRequested,
     auth: {
@@ -190,7 +192,7 @@ export class SynchPluginController implements SynchSettingsController {
   private readonly startup = this.application.startup;
   private readonly versionHistoryController = new SynchVersionHistoryController({
     plugin: this.plugin,
-    syncController: this.syncController,
+    history: this.syncController.history,
     isSyncEnabled: () => this.isSyncEnabled(),
     getSyncFileRules: () => this.getSyncFileRules(),
     hasAuthenticatedSession: () => this.hasAuthenticatedSession(),
@@ -231,8 +233,16 @@ export class SynchPluginController implements SynchSettingsController {
   constructor(private readonly deps: SynchPluginControllerDeps) {}
 
   async initialize(layoutReady: Promise<void>): Promise<void> {
-    void this.diagnostics.initialize();
-    await this.application.initialize(layoutReady);
+    this.diagnostics.initialize();
+    try {
+      await this.application.initialize(layoutReady);
+    } catch (error) {
+      if (!this.application.signal.aborted) {
+        // Keep the opt-in switch and the diagnostic-only command alive.
+        await this.application.stop().catch(() => {});
+      }
+      throw error;
+    }
   }
 
   /** Vault operations need the loaded file index and initial authentication. */
@@ -415,24 +425,19 @@ export class SynchPluginController implements SynchSettingsController {
     return this.syncController.getSyncProgress();
   }
 
-  getSyncLogs(): SynchSyncLogs {
-    return this.diagnostics.getSnapshot();
+  isRecordingSyncLogs(): boolean {
+    return this.diagnostics.recording;
   }
 
-  clearSyncLogs(): Promise<void> {
-    return this.diagnostics.clear();
-  }
-
-  subscribeSyncLogs(listener: () => void): () => void {
-    return this.diagnostics.subscribe(listener);
+  setRecordingSyncLogs(enabled: boolean): void {
+    if (!this.diagnostics.setRecording(enabled)) {
+      new Notice(enabled ? t("diagnostics.enableFailed") : t("diagnostics.disableFailed"));
+    }
+    this.refreshUi();
   }
 
   openSyncLogs(): void {
-    new SyncLogsModal(this.plugin.app, {
-      getSyncLogs: () => this.getSyncLogs(),
-      clearSyncLogs: () => this.clearSyncLogs(),
-      subscribeSyncLogs: (listener) => this.subscribeSyncLogs(listener),
-    }).open();
+    new SyncLogsModal(this.plugin.app, this.diagnostics, enabled => this.setRecordingSyncLogs(enabled)).open();
   }
 
   openDeletedFiles(): void {
@@ -577,37 +582,7 @@ export class SynchPluginController implements SynchSettingsController {
     return this.settingsStore.getSnapshot().apiBaseUrl;
   }
 
-  async getPresenceEntryIds(paths: readonly string[]): Promise<Array<string | null>> {
-    try {
-      return await this.syncController.getPresenceEntryIds(paths);
-    } catch {
-      return paths.map(() => null);
-    }
-  }
-
-  async getPresencePath(entryId: string): Promise<string | null> {
-    try {
-      return await this.syncController.getPresencePath(entryId);
-    } catch {
-      return null;
-    }
-  }
-
-  setPresenceRelay(relay: PresenceRelay | null): void {
-    this.syncController.setPresenceRelay(relay);
-  }
-
-  setPresenceWatch(entryIds: string[] | null): void {
-    this.syncController.setPresenceWatch(entryIds);
-  }
-
-  updatePresence(entryId: string, selection: PresenceSelection): void {
-    this.syncController.updatePresence(entryId, selection);
-  }
-
-  clearPresence(): void {
-    this.syncController.clearPresence();
-  }
+  get presence() { return this.syncController.presence; }
 
   getSyncFileRules(): SyncFileRules {
     return this.application.getSyncFileRules();
@@ -636,10 +611,42 @@ export class SynchPluginController implements SynchSettingsController {
     });
   }
 
-  async updateExcludedFolders(paths: string[]): Promise<void> {
-    await this.updateSyncFileRules({
-      excludedFolders: paths,
+  async setMenuExclusion(
+    key: "excludedFolders" | "excludedPatterns",
+    value: string,
+    excluded: boolean,
+  ): Promise<boolean> {
+    await this.updateSyncFileRules(current => ({
+      [key]: excluded ? [...current[key], value] : current[key].filter(entry => entry !== value),
+    }));
+    // The runtime can report a failed write through onSyncError and still resolve.
+    return this.getSyncFileRules()[key].includes(value) === excluded;
+  }
+
+  async updateExclusions(
+    key: "excludedFolders" | "excludedPatterns",
+    initial: string[],
+    edited: string[],
+  ): Promise<void> {
+    // Apply only the editor's changes. A menu action or another editor may
+    // have saved a different list since these settings were rendered.
+    const original = new Set(initial);
+    await this.updateSyncFileRules(current => {
+      const saved = new Set(current[key]);
+      const next = edited.filter(entry => !original.has(entry) || saved.has(entry));
+      for (const entry of saved) {
+        if (!original.has(entry)) next.push(entry);
+      }
+      return { [key]: next };
     });
+  }
+
+  listVaultFilePaths(): string[] {
+    return this.plugin.app.vault
+      .getFiles()
+      .map((file) => file.path)
+      .filter((path) => path.length > 0)
+      .sort((left, right) => left.localeCompare(right));
   }
 
   async updateIncludedHiddenFolders(paths: string[]): Promise<void> {
@@ -784,6 +791,73 @@ export class SynchPluginController implements SynchSettingsController {
         openExternalUrl(url.toString());
       }).open();
     } catch (error) { this.notifyError(error, "error.vaultConnection"); }
+  }
+
+  async changeVaultPassword(): Promise<void> {
+    const vaultId = this.remoteVaultManager.getActiveSession()?.summary.vaultId ?? this.connectedVaultId();
+    if (!vaultId) {
+      return;
+    }
+
+    try {
+      const apiBaseUrl = this.getApiBaseUrl();
+      const token = this.authManager.getAuthSessionToken();
+      const { manager, isCurrentAccount } = await this.createVaultAccessContext();
+      const remoteVaultClient = new RemoteVaultClient(defaultHttpClient);
+
+      const changed = await openChangeVaultPasswordModal(
+        this.plugin.app,
+        async ({ currentPassword, newPassword, confirmPassword }) => {
+          if (!isCurrentAccount()) {
+            throw new Error(t("sharing.accountChanged"));
+          }
+
+          const bootstrap = await remoteVaultClient.getRemoteVaultBootstrap(
+            apiBaseUrl,
+            token,
+            vaultId,
+          );
+          const wrapper = bootstrap.wrappers.find(
+            (candidate) =>
+              candidate.kind === "password" &&
+              candidate.userId === manager.userId &&
+              candidate.keyVersion === bootstrap.vault.activeKeyVersion &&
+              candidate.revokedAt === null,
+          );
+          if (!wrapper) {
+            throw new Error(t("vault.noPasswordWrapper"));
+          }
+
+          let key: Uint8Array;
+          try {
+            key = await unwrapRemoteVaultKeyWithPassword(currentPassword, wrapper.envelope, {
+              vaultId,
+              userId: manager.userId,
+            });
+          } catch (error) {
+            if (
+              (error instanceof DOMException && error.name === "OperationError") ||
+              (error instanceof Error && error.name === "VaultPasswordError")
+            ) {
+              throw new IncorrectCurrentPasswordError();
+            }
+            throw error;
+          }
+
+          try {
+            await manager.changePassword(vaultId, key, newPassword, confirmPassword);
+          } finally {
+            key.fill(0);
+          }
+        },
+      );
+
+      if (changed) {
+        new Notice(t("vault.passwordChanged"));
+      }
+    } catch (error) {
+      this.notifyError(error, "error.vaultPasswordChange");
+    }
   }
 
   openRemoteVaultManagementPage(): void {
@@ -991,15 +1065,15 @@ export class SynchPluginController implements SynchSettingsController {
     this.emitUiEvent({ type: "storage-status-changed" });
   }
 
-  private async updateSyncFileRules(changes: Partial<SyncFileRules>): Promise<void> {
-    await this.syncController.updateDeviceFileRules(async (onChange) => {
+  private async updateSyncFileRules(changes: FileRuleUpdate): Promise<void> {
+    await this.syncController.rules.update(async ({ invalidate }) => {
       const changed = await this.settingsStore.updateFileRules(
-        changes, this.configDir(), onChange,
+        changes, this.configDir(), invalidate,
       );
-      if (!changed) return false;
-      if (this.isSyncEnabled()) return true;
+      if (!changed) return "unchanged";
+      if (this.isSyncEnabled()) return "changed";
       this.syncController.stopAutoSyncAndMarkPaused();
-      return false;
+      return "paused";
     });
   }
 
@@ -1016,7 +1090,7 @@ export class SynchPluginController implements SynchSettingsController {
       return;
     }
 
-    await this.syncController.reconcileAfterFileRuleChange();
+    await this.syncController.rules.reconcile();
   }
 
   private async collectSelectableHiddenFolders(

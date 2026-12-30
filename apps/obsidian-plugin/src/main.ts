@@ -1,5 +1,9 @@
 import { initializeSyncRuntime } from "@synch/sync-runtime";
 import {
+  isPortableVaultPath, isReservedSyncPath, isSyncableVaultPath, normalizeVaultPath,
+  validateGlobPattern, vaultPathAliasKey,
+} from "@synch/sync-runtime/rules";
+import {
   Notice,
   Platform,
   Plugin,
@@ -8,10 +12,13 @@ import {
   type SettingDefinitionItem,
   setIcon,
   TFile,
+  TFolder,
   type TAbstractFile,
 } from "obsidian";
 
 import { t } from "./i18n";
+import { ObsidianSyncDiagnostics } from "./adapters/sync-diagnostics";
+import { SyncLogsModal } from "./ui/settings/sync-logs-modal";
 import { registerSynchAccountCommands, registerSynchCommands } from "./ui/commands";
 import { SynchBlockedFileDecorator } from "./ui/blocked-files/blocked-file-decorator";
 import { SynchOpenFilePresence } from "./ui/presence/open-file-presence";
@@ -29,14 +36,26 @@ import {
 } from "./ui/conflicts/conflict-view";
 import { registerConflictFileActions } from "./ui/conflicts/conflict-file-actions";
 import { SynchSettingTab } from "./ui/settings/settings-tab";
+import { findCoveringParent } from "./ui/settings/modals";
 
 const QUIT_IN_FLIGHT_SYNC_GRACE_MS = 3_000;
+function hasHiddenPathSegment(path: string): boolean {
+  return path.split("/").some((segment) => segment.startsWith("."));
+}
 
-// The normal settings and diagnostic formatters both depend on WebAssembly.
+// Keep access to the recording switch even if WebAssembly cannot start.
 class StartupFailureTab extends PluginSettingTab {
+  constructor(plugin: Plugin, private readonly openLogs: () => void) {
+    super(plugin.app, plugin);
+  }
+
   getSettingDefinitions(): SettingDefinitionItem[] {
     return [
       { name: t("sync.label"), desc: t("sync.runtimeUnavailable") },
+      {
+        name: t("diagnostics.header"),
+        render: setting => { setting.addButton(button => button.setButtonText(t("diagnostics.open")).onClick(this.openLogs)); },
+      },
     ];
   }
 }
@@ -51,16 +70,32 @@ export default class SynchPlugin extends Plugin {
   private statusBar: SynchStatusBar | null = null;
   private settingsTab: SynchSettingTab | null = null;
 
+  private showStartupFailure(diagnostics: ObsidianSyncDiagnostics) {
+    this.register(() => { void diagnostics.close(); });
+    const open = () => new SyncLogsModal(this.app, diagnostics, enabled => {
+      if (!diagnostics.setRecording(enabled)) {
+        new Notice(enabled ? t("diagnostics.enableFailed") : t("diagnostics.disableFailed"));
+      }
+    }).open();
+    this.addCommand({ id: "open-sync-logs", name: t("diagnostics.openCommand"), callback: open });
+    this.addSettingTab(new StartupFailureTab(this, open));
+    new Notice(t("sync.runtimeUnavailable"), 10_000);
+  }
+
   async onload(): Promise<void> {
+    const diagnostics = new ObsidianSyncDiagnostics(this);
+    diagnostics.initialize();
     try {
       initializeSyncRuntime();
     } catch {
-      this.addSettingTab(new StartupFailureTab(this.app, this));
-      new Notice(t("sync.runtimeUnavailable"), 10_000);
+      diagnostics.engineReady(false);
+      this.showStartupFailure(diagnostics);
       return;
     }
 
+    diagnostics.engineReady(true);
     const controller = new SynchPluginController({
+      diagnostics,
       plugin: this,
       refreshUi: () => {
         this.refreshUi();
@@ -87,7 +122,14 @@ export default class SynchPlugin extends Plugin {
       if (this.controller === controller) controller.registerVaultEvents();
       resolve();
     }));
-    await controller.initialize(layoutReady);
+    try {
+      await controller.initialize(layoutReady);
+    } catch {
+      if (this.controller !== controller) return;
+      this.controller = null;
+      this.showStartupFailure(diagnostics);
+      return;
+    }
     if (this.controller !== controller) return;
 
     // Record connectivity changes even while the layout and authentication are pending.
@@ -125,6 +167,7 @@ export default class SynchPlugin extends Plugin {
     this.addSettingTab(this.settingsTab);
     registerSynchCommands(this, controller);
     this.registerVersionHistoryMenus(controller);
+    this.registerFileMenu(controller);
     this.registerQuitGrace(controller);
 
     this.refreshUi();
@@ -199,6 +242,48 @@ export default class SynchPlugin extends Plugin {
     this.registerEvent(
       this.app.workspace.on("editor-menu", (menu, _editor, info) => {
         addMenuItem(menu, info.file);
+      }),
+    );
+  }
+
+  private registerFileMenu(controller: SynchPluginController): void {
+    this.registerEvent(
+      this.app.workspace.on("file-menu", (menu, file) => {
+        const configDir = this.app.vault.configDir;
+        const normalizedPath = normalizeVaultPath(file.path);
+        if (normalizedPath !== file.path || !isPortableVaultPath(normalizedPath) ||
+            isReservedSyncPath(vaultPathAliasKey(normalizedPath), vaultPathAliasKey(configDir))) {
+          return;
+        }
+
+        const fileRules = controller.getSyncFileRules();
+
+        const addAction = (key: "excludedFolders" | "excludedPatterns", value: string) => {
+          const exclude = !fileRules[key].includes(value);
+          menu.addItem(item => item
+            .setTitle(exclude ? t("fileMenu.exclude") : t("fileMenu.include"))
+            .setIcon(exclude ? "eye-off" : "check-circle")
+            .onClick(async () => {
+              if (!await controller.setMenuExclusion(key, value, exclude)) return;
+              new Notice(exclude
+                ? t("fileMenu.excludedNotice", { path: normalizedPath })
+                : t("fileMenu.includedNotice", { path: normalizedPath }));
+              this.refreshUi();
+            }));
+        };
+
+        if (file instanceof TFolder) {
+          if (hasHiddenPathSegment(normalizedPath) ||
+              findCoveringParent(normalizedPath, fileRules.excludedFolders) !== null) return;
+          addAction("excludedFolders", normalizedPath);
+        } else if (file instanceof TFile) {
+          const pattern = normalizedPath.includes("/") ? normalizedPath : `/${normalizedPath}`;
+          if (validateGlobPattern(pattern) !== null) return;
+          // Removing this one rule must actually make the file eligible.
+          const excludedPatterns = fileRules.excludedPatterns.filter(value => value !== pattern);
+          if (!isSyncableVaultPath(normalizedPath, { ...fileRules, excludedPatterns }, configDir)) return;
+          addAction("excludedPatterns", pattern);
+        }
       }),
     );
   }

@@ -22,15 +22,43 @@ it("starts one JS polling timer and clears it on stop", async ({ sync }) => {
   useTestTimers();
   const listFiles = vi.fn(async () => []);
   const loop = await sync.create({ scanner: { listFiles }, selection });
-  await loop.startAutoSync();
-  await loop.startAutoSync();
+  await loop.startTransfers();
+  await loop.startTransfers();
   await vi.advanceTimersByTimeAsync(59_999);
   expect(listFiles).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(1);
   expect(listFiles).toHaveBeenCalledOnce();
-  loop.stopAutoSync();
+  loop.stopTransfers();
   await vi.advanceTimersByTimeAsync(60_000);
   expect(listFiles).toHaveBeenCalledOnce();
+});
+
+it("discovers a missed ordinary create without rereading unchanged notes or requiring hidden folders", async ({ sync, store }) => {
+  useTestTimers();
+  const stable = localFile("known.md", encodeUtf8("old"));
+  await store.upsertEntry(syncedEntry({
+    entryId: crypto.randomUUID(), path: stable.path, hash: await hashBytes(await stable.readBytes()),
+    blobId: "blob", localMtime: stable.mtime, localSize: stable.size,
+  }));
+  const read = vi.spyOn(stable, "readBytes");
+  const files = [stable];
+  const listFiles = vi.fn(async () => files.slice());
+  const queued = createDeferred();
+  const loop = await sync.create({
+    scanner: { listFiles }, selection: { fileRules: { includedHiddenFolders: [] }, vaultConfigRules: { enabled: false } },
+    shouldDeferSyncWork: () => true, onLocalChangeQueued: queued.resolve, onError: queued.reject,
+  });
+  await loop.startAutoSync();
+  files.push(localFile("missed.md", encodeUtf8("new")));
+  await vi.advanceTimersByTimeAsync(14 * 60_000);
+  expect(listFiles).toHaveBeenCalledOnce();
+  await vi.advanceTimersByTimeAsync(60_000);
+  await queued.promise;
+  expect(listFiles).toHaveBeenCalledTimes(2);
+  expect(read).not.toHaveBeenCalled();
+  expect(await store.listDirtyEntries()).toMatchObject([{ hash: await hashBytes(encodeUtf8("new")), op: "upsert" }]);
+  const [rows] = await store.readEntries(["all"]);
+  expect(rows.some(row => row.localPath === "missed.md")).toBe(false);
 });
 
 it("checks hidden files and settings without reopening the index until the full scan is due", async ({ sync, store }) => {
@@ -46,7 +74,7 @@ it("checks hidden files and settings without reopening the index until the full 
   const listHiddenFiles = vi.fn(async () => [files[1]]);
   const configFiles = vi.fn(async () => [files[2]]);
   const loop = await sync.create({ scanner: { listFiles, listHiddenFiles }, configFiles, selection });
-  await loop.startScheduledSync();
+  await loop.startAutoSync();
   expect(listFiles).toHaveBeenCalledOnce();
   const index = vi.spyOn(store, "scanEntries");
   await vi.advanceTimersByTimeAsync(14 * 60_000);
@@ -80,7 +108,7 @@ it("reconciles across the entire vault when a note moves into a hidden folder", 
     scanner: { listFiles, listHiddenFiles: async () => [file] }, selection,
     shouldDeferSyncWork: () => true, onLocalChangeQueued: queued.resolve, onError: queued.reject,
   });
-  await loop.startScheduledSync();
+  await loop.startAutoSync();
   file.path = ".assets/note.md";
   await vi.advanceTimersByTimeAsync(60_000);
   await queued.promise;
@@ -105,7 +133,7 @@ it("rechecks settings metadata and only remembers a successfully committed listi
     configFiles: async () => [setting], shouldDeferSyncWork: () => true, onError,
   });
   await loop.reconcileOnce();
-  await loop.startAutoSync();
+  await loop.startTransfers();
   setting.mtime++;
   const error = new Error("scan failed");
   vi.spyOn(store, "scanEntries").mockRejectedValueOnce(error);
@@ -131,7 +159,7 @@ it("detects deletion after a hidden file appeared only during path lookup", asyn
     scanner: { listFiles: async () => [], listHiddenFiles: async () => [], lookupFile },
     selection, shouldDeferSyncWork: () => true, onLocalChangeQueued: queued.resolve, onError: queued.reject,
   });
-  await loop.startScheduledSync();
+  await loop.startAutoSync();
   expect(lookupFile).toHaveBeenCalledWith(file.path);
   expect(await store.listDirtyEntries()).toEqual([]);
   await vi.advanceTimersByTimeAsync(60_000);
@@ -153,7 +181,7 @@ it("rechecks a listed hidden file that disappeared at lookup and came back with 
     scanner: { listFiles: async () => [file], listHiddenFiles: async () => [file], lookupFile },
     selection, shouldDeferSyncWork: () => true, onLocalChangeQueued: queued.resolve, onError: queued.reject,
   });
-  await loop.startScheduledSync();
+  await loop.startAutoSync();
   expect(lookupFile).toHaveBeenCalledOnce();
   expect(await store.listDirtyEntries()).toEqual([]);
   await vi.advanceTimersByTimeAsync(60_000);
@@ -189,9 +217,9 @@ it("detects deletion of a hidden file installed by a pull between two empty list
   });
   onTestFinished(() => loop.dispose());
   await attachTestStore(loop, store);
-  await loop.startScheduledSync();
+  await loop.startAutoSync();
   loop.advanceCursor();
-  await loop.waitForSyncWork();
+  await loop.waitForTransfers();
   expect(onError).not.toHaveBeenCalled();
   expect(vault.text(path)).toBe("download");
   defer = true;
@@ -211,12 +239,12 @@ it("discards a late poll after stop and falls back to a full listing on an uncer
     throw new Error("unstable folder");
   }).mockRejectedValueOnce(new Error("retry listing"));
   const loop = await sync.create({ scanner: { listFiles, listHiddenFiles }, selection });
-  await loop.startScheduledSync();
+  await loop.startAutoSync();
   await vi.advanceTimersByTimeAsync(60_000);
   expect(listFiles).toHaveBeenCalledTimes(2);
   await vi.advanceTimersByTimeAsync(60_000);
   expect(listHiddenFiles).toHaveBeenCalledTimes(2);
-  loop.stopAutoSync();
+  loop.stopTransfers();
   gate.resolve();
   await vi.advanceTimersByTimeAsync(1);
   expect(listFiles).toHaveBeenCalledTimes(2);

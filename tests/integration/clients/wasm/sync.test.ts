@@ -1,5 +1,6 @@
 import { onTestFinished, describe, expect, test, vi } from "bun:test";
 import { signUp } from "@synch/sync-testkit/account";
+import { expectSubmittedUpload } from "../../../harness/observations";
 import { seedLegacy } from "../../../harness/legacy";
 import { startUpgradeServer } from "@synch/sync-testkit/server";
 import { syncAndSettle, SyncWorld } from "../../../harness/world";
@@ -84,8 +85,8 @@ describe.each([...runtimes, ...(runtimes.includes("self-host") ? ["legacy" as co
     for (const mutation of commits.flatMap(frame => frame.mutations)) {
       expect(!!mutation.contentRef).toBe(!legacy);
     }
-    expect(a.diagnostics.getSnapshot().text).toContain('file_sync_completed direction="upload"');
-    expect(b.diagnostics.getSnapshot().text).toContain('file_sync_completed direction="download"');
+    expect(a.fileEvents).toContainEqual(expect.objectContaining({ type: "file_sync_completed", direction: "upload" }));
+    expect(b.fileEvents).toContainEqual(expect.objectContaining({ type: "file_sync_completed", direction: "download" }));
     expect(a.network.uploads.length).toBeGreaterThan(0);
     expect(b.network.downloads).toEqual(expect.arrayContaining(a.network.uploads));
     for (const text of [...a.network.sent, ...b.network.received, ...a.network.uploads.map(bytes => new TextDecoder().decode(bytes))]) {
@@ -161,7 +162,7 @@ describe.each([...runtimes, ...(runtimes.includes("self-host") ? ["legacy" as co
     expect(b.network.downloads).toHaveLength(downloads);
     faultyDisk.mockRestore();
     b.errors.length = 0;
-    await b.runtime.syncNow();
+    await b.runtime.transferNow();
     await expect.poll(() => b.vault.readText("paper.pdf")).toBe("desktop edit");
     const copies = (await b.vault.listFiles()).filter((file) => file.path.includes(legacy ? ".sync-conflict-" : " (conflict "));
     expect(await Promise.all(copies.map((file) => b.vault.readText(file.path)))).toEqual(["phone-only edit"]);
@@ -174,7 +175,7 @@ describe.each([...runtimes, ...(runtimes.includes("self-host") ? ["legacy" as co
     await b.write("a.pdf", "replacement");
     b.updateFileRules({ excludedFolders: ["Archive"] });
     await b.connect();
-    await b.runtime.syncNow();
+    await b.runtime.transferNow();
     expect(await b.runtime.hasPendingMutations()).toBe(true);
     expect(await b.vault.readText("Archive/a.pdf")).toBe("original");
     expect(await b.vault.readText("a.pdf")).toBe("replacement");
@@ -301,7 +302,7 @@ describe.each([...runtimes, ...(runtimes.includes("self-host") ? ["legacy" as co
     await a.vault.writeText("note.md", "after");
     await expect(world.waitForAutomaticSync(target, 100)).rejects.toThrow("expected idle at cursor");
     expect(await b.vault.readText("note.md")).toBe("before");
-    await a.runtime.syncFiles();
+    await a.runtime.syncNow();
     await world.waitForAutomaticSync(target);
     await world.expectFiles({ "note.md": "after" });
   });
@@ -310,6 +311,52 @@ describe.each([...runtimes, ...(runtimes.includes("self-host") ? ["legacy" as co
     it.runIf(!legacy || scenario.legacy)(`shared sync / ${scenario.name}`, async ({ world }) => {
       await runScenario(world, scenario);
       recordPass(runtime, scenario.name);
+    });
+  }
+
+  for (const operation of ["edit", "rename", "delete"] as const) {
+    it.runIf(!legacy)(`recovers a committed upload after a lost reply and a peer ${operation}`, async ({ world }) => {
+      const { a, b } = world;
+      const baseRevision = operation === "delete" ? 1 : 0;
+      if (baseRevision) await world.seed({ "note.md": "original" });
+      const start = a.network.sent.length;
+      await a.write("note.md", "submitted");
+      const { lost, result } = await a.network.controls.loseCommitReply(() => a.runtime.syncOnce(undefined));
+      expect(lost).toBe(1);
+      expect(result.complete).toBe(false);
+      const sent = a.network.sent.slice(start).map(text => JSON.parse(text)).find(frame => frame.type === "commit_mutations").mutations[0];
+      const [[saved]] = await a.store.readEntries(["all"]);
+      expect(saved).toMatchObject({
+        entryId: sent.entryId, baseRevision, localPath: "note.md",
+        pendingMutationId: sent.mutationId,
+        pendingEncryptedMetadata: sent.encryptedMetadata,
+        pendingV3: { contentRef: sent.contentRef },
+      });
+      expectSubmittedUpload(saved, "v3");
+      expect(await a.runtime.hasPendingMutations()).toBe(true);
+      const reopened = await world.reopen(a);
+      await b.connect();
+      await syncAndSettle(b);
+      expect(await b.vault.readText("note.md")).toBe("submitted");
+      const expected: Record<string, string> = {};
+      if (operation === "edit") {
+        await b.write("note.md", "peer edit");
+        expected["note.md"] = "peer edit";
+      } else if (operation === "rename") {
+        await b.rename("note.md", "other.md");
+        expected["other.md"] = "submitted";
+      } else {
+        await b.remove("note.md");
+      }
+      await syncAndSettle(b);
+
+      await world.syncInOrder(reopened, b);
+      await world.expectFiles(expected, baseRevision + 2);
+      if (operation !== "delete") {
+        const path = operation === "rename" ? "other.md" : "note.md";
+        expect((await reopened.store.getEntryByPath(path))?.entryId).toBe(sent.entryId);
+      }
+      await world.resyncAndExpectStable();
     });
   }
 
@@ -465,7 +512,7 @@ describe.each([...runtimes, ...(runtimes.includes("self-host") ? ["legacy" as co
       await a.connect(); await syncAndSettle(a);
       const original = await a.runtime.getEntryIdForPath("same.md");
       if (!original) throw new Error("Missing original file identity");
-      await b.connect(); await b.runtime.syncNow();
+      await b.connect(); await b.runtime.transferNow();
       const copy = (await b.vault.listFiles()).find(file => file.path.startsWith("same (conflict "));
       if (!copy) throw new Error("Missing local conflict copy");
       expect(await b.vault.readText("same.md")).toBe("left\n");
@@ -485,7 +532,7 @@ describe.each([...runtimes, ...(runtimes.includes("self-host") ? ["legacy" as co
     await b.write("note.md", "one\ntwo\nTHREE\n");
     await b.network.controls.during("commit", async () => {
       await b.connect();
-      await b.runtime.syncNow();
+      await b.runtime.transferNow();
     }, async () => {
       await a.connect();
       await syncAndSettle(a);
@@ -508,7 +555,7 @@ describe.each([...runtimes, ...(runtimes.includes("self-host") ? ["legacy" as co
     if (failure === "wrong key") b.key = crypto.getRandomValues(new Uint8Array(32));
     else b.network.tamperBlob = true;
     await b.connect();
-    await b.runtime.syncNow();
+    await b.runtime.transferNow();
     await expect.poll(() => b.errors.length).toBeGreaterThan(0);
     expect(await b.snapshot()).toEqual(before);
     expect((await b.store.readSyncConnection())?.lastPulledCursor).toBe(checkpoint?.lastPulledCursor);

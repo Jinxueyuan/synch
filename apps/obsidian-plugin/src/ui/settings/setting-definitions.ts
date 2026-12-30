@@ -15,8 +15,10 @@ import type { SynchSettingsController } from "./controller";
 import {
   getPluginUpdateRowContent,
   populateAuthenticationSetting,
+  populateChangeVaultPasswordSetting,
   populateDeletedFilesSetting,
   folderRuleItems,
+  ignorePatternsItem,
   populatePluginUpdateSetting,
   populateServerModeSetting,
   populateServerUrlSetting,
@@ -277,6 +279,15 @@ export function buildSynchSettingDefinitions(
     });
   }
 
+  definitions.push({
+    name: t("vault.changePassword"),
+    desc: t("vault.changePasswordDesc"),
+    aliases: [t("vault.updatePassword")],
+    render: (setting) => {
+      populateChangeVaultPasswordSetting(setting, controller);
+    },
+  });
+
   definitions.push(
     {
       name: t("conflict.header"),
@@ -408,7 +419,12 @@ function buildFileSyncItems(
       prefix: "excluded",
       folders: fileRules.excludedFolders,
       load: () => controller.listSelectableExcludedFolderPaths(),
-      update: paths => controller.updateExcludedFolders(paths),
+      update: paths => controller.updateExclusions("excludedFolders", fileRules.excludedFolders, paths),
+    }),
+    ignorePatternsItem(host.app, requestRefresh, {
+      patterns: fileRules.excludedPatterns,
+      loadVaultFilePaths: () => controller.listVaultFilePaths(),
+      update: patterns => controller.updateExclusions("excludedPatterns", fileRules.excludedPatterns, patterns),
     }),
     ...folderRuleItems(host.app, requestRefresh, {
       prefix: "hiddenFolders",
@@ -594,9 +610,9 @@ function diagnosticsDefinitions(
       heading: t("diagnostics.groupHeading"),
       items: [
         {
-          name: t("diagnostics.header"),
+          name: t("diagnostics.record"),
           render: (setting) =>
-            populateSyncDiagnosticsSetting(setting, host.app, host.controller),
+            populateSyncDiagnosticsSetting(setting, host.controller),
         },
       ],
     },

@@ -23,6 +23,30 @@ it("uses the same native worker across the vault store crate split", async () =>
   expect(legacy).toEqual(["rustc", ...args, "--", "--check-cfg=cfg(synch_legacy_store)", "--cfg=synch_legacy_store"]);
 });
 
+it("selects legacy runtime paths independently of the native worker profile", async () => {
+  const source = join(temporary, "crates/sync-runtime/src");
+  await mkdir(source, { recursive: true });
+  await writeFile(join(source, "operations.rs"), "");
+  expect(nativeBuildArgs(temporary)).toContain("--cfg=synch_legacy_runtime");
+  const memory = join(temporary, "crates/sync-resources/src/memory");
+  await mkdir(memory, { recursive: true });
+  await writeFile(join(memory, "tuning.rs"), "");
+  expect(nativeBuildArgs(temporary)).toContain("--cfg=synch_legacy_runtime");
+  await rm(join(source, "operations.rs"));
+  expect(nativeBuildArgs(temporary)).not.toContain("--cfg=synch_legacy_runtime");
+});
+
+it("selects the file callback owner when pinning the worker across revisions", async () => {
+  const diagnostics = join(temporary, "crates/sync-diagnostics");
+  await mkdir(diagnostics, { recursive: true });
+  await writeFile(join(diagnostics, "Cargo.toml"), "");
+  expect(nativeBuildArgs(temporary)).toContain("--cfg=synch_legacy_file_status");
+  const transfer = join(temporary, "crates/sync-runtime/src/transfer");
+  await mkdir(transfer, { recursive: true });
+  await writeFile(join(transfer, "events.rs"), "");
+  expect(nativeBuildArgs(temporary)).not.toContain("--cfg=synch_legacy_file_status");
+});
+
 it("builds the adaptive native worker on both sides of the profile rename", async () => {
   const memory = join(temporary, "crates/sync-resources/src/memory");
   await mkdir(memory, { recursive: true });

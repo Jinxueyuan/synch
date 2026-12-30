@@ -4,7 +4,7 @@ use super::{Device, Expected, Input, RemoteKind, Result, Simulation, Step, Workl
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use sync_simulation_host::{BodyTraffic, Fault, admission};
+use sync_simulation_host::{BodyTraffic, Fault, Request, admission};
 
 #[derive(Clone, Copy, Debug, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
@@ -64,9 +64,12 @@ impl Injection {
             let mut previous = admission::checked(device)?;
             *device = simulation.restart(device)?;
             device.budget.enable_metrics();
-            // The new session resumes the saved transfer without a timer.
+            // Pull the accepted revision before retrying any remaining drafts.
             device.stats().borrow_mut().retry_count += 1;
-            device.clock.run(device.drain(true))?;
+            if self.kind == Fault::AfterCommit {
+                device.clock.run(device.transfer(Request::Pull))?;
+            }
+            device.clock.run(device.transfer(Request::Push))?;
             previous.append(admission::checked(device)?);
             previous
         } else {

@@ -12,7 +12,6 @@ import type {
   SynchServerCompatibilityStatus,
   SynchStorageStatus,
   SynchStorageDisplayState,
-  SynchSyncLogs,
   SynchSubscriptionStatus,
   SynchSyncState,
   SynchVersionPreview,
@@ -37,9 +36,9 @@ export interface SynchSettingsController {
   getSyncState(): SynchSyncState;
   getSyncPercent(): number;
   getSyncProgress(): UserVisibleSyncProgress;
-  getSyncLogs(): SynchSyncLogs;
-  clearSyncLogs(): void | Promise<void>;
-  subscribeSyncLogs(listener: () => void): () => void;
+  isRecordingSyncLogs(): boolean;
+  setRecordingSyncLogs(enabled: boolean): void;
+  openSyncLogs(): void;
   listBlockedSyncFiles(): Promise<SynchBlockedSyncFile[]>;
   isSyncEnabled(): boolean;
   hasUnsavedPause(): boolean;
@@ -64,6 +63,7 @@ export interface SynchSettingsController {
   connectRemoteVaultFromPrompt(): Promise<void>;
   openRemoteVaultManagementPage(): void;
   openVaultSharing(): Promise<void>;
+  changeVaultPassword(): Promise<void>;
   disconnectRemoteVault(): Promise<void>;
   updateApiBaseUrl(value: string): Promise<void>;
   getSyncFileRules(): SyncFileRules;
@@ -72,8 +72,9 @@ export interface SynchSettingsController {
     key: K,
     value: SyncFileRules[K],
   ): Promise<void>;
-  updateExcludedFolders(paths: string[]): Promise<void>;
+  updateExclusions(key: "excludedFolders" | "excludedPatterns", initial: string[], edited: string[]): Promise<void>;
   listSelectableExcludedFolderPaths(): string[];
+  listVaultFilePaths(): string[];
   updateIncludedHiddenFolders(paths: string[]): Promise<void>;
   listSelectableIncludedHiddenFolderPaths(): Promise<string[]>;
   updateVaultConfigSyncRule<K extends keyof VaultConfigSyncRules>(

@@ -178,21 +178,21 @@ export function moves({ setup, mobile, baseUrl }: Context) {
       await creating.vault.save(to, unrelated);
       await b.runtime.reconcileOnce();
       expect((await a.runtime.syncOnce(undefined)).complete).toBe(true);
-      const [created] = await creating.store.readEntries(["all"]);
-      const independent = created.find(row => row.localPath === to)!;
+      const independent = (await creating.store.getEntryByPath(to))!;
+      const draft = await creating.store.getDirtyEntryMutation(independent.entryId);
       expect(independent.entryId).not.toBe(initial.entryId);
 
       // The published file keeps the destination. An unsent move can
       // return to its source, while a new file needs a conflict name.
       const movedPath = first === "rename" ? to : source;
-      const createdPath = first === "rename" ? `destination (conflict ${independent.pendingMutationId}).md` : to;
+      const createdPath = first === "rename" ? `destination (conflict ${draft!.mutationId}).md` : to;
       // The adapter updates the files before Obsidian refreshes its TFiles.
       // The post-move scan still sees the former destination size.
       const report = await b.runtime.syncOnce(undefined);
       expect(report.complete).toBe(false);
-      expect(b.device.diagnostics.getSnapshot().text).toContain(
-        'file_snapshot_changed path="destination.md" stage="scan" check="listing"',
-      );
+      expect(b.device.snapshots).toContainEqual(expect.objectContaining({
+        type: "file_snapshot_changed", path: "destination.md", stage: "scan", check: "listing",
+      }));
       expect(b.device.errors).toEqual([]);
       expect(b.device.network.uploads).toHaveLength(first === "rename" ? 1 : 0);
       const commits = b.device.network.sent.map(frame => JSON.parse(frame))

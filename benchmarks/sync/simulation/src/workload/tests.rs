@@ -127,7 +127,7 @@ fn seeded_notes_match_an_uploaded_vault_on_an_independent_reader() {
         .map(|entry| (entry.path.clone(), digest(&entry.bytes(false))))
         .collect();
     let pull = |device: &Device| {
-        device.clock.run(device.drain(false)).unwrap();
+        device.clock.run(device.transfer(Request::Pull)).unwrap();
         verify(device, &expected, false).unwrap();
         let counts = device.stats().borrow();
         (
@@ -294,11 +294,14 @@ fn initial_transfers_batch_and_converge() {
         let result = &initial["metrics"];
         assert_eq!(result["filesApplied"], 117);
         assert!(result["transferItemsP95"].as_u64().unwrap() > 1);
-        // The journals still cover every file. Independent writes
-        // should share transactions, even on a short final page.
-        let writes_per_file = if work == Workload::InitialPush { 4 } else { 2 };
-        assert!(result["storeTransactions"].as_u64().unwrap() < 117 * writes_per_file);
-        assert!(result["storeRowsWritten"].as_u64().unwrap() >= 117 * writes_per_file);
+        // The measured push writes only the accepted row for each draft.
+        let writes = if work == Workload::InitialPush {
+            117
+        } else {
+            234
+        };
+        assert!(result["storeTransactions"].as_u64().unwrap() < writes);
+        assert!(result["storeRowsWritten"].as_u64().unwrap() >= writes);
     }
 }
 
@@ -424,7 +427,7 @@ fn every_requested_fault_fires_and_recovers_without_an_extra_sync() {
             m["firstRecoveredFileMs"].as_f64().unwrap() <= m["convergenceMs"].as_f64().unwrap()
         );
         if kind == Fault::AfterCommit {
-            assert_eq!(m["commitAttempts"], 2);
+            assert_eq!(m["commitAttempts"], 1);
             assert_eq!(m["acceptedRevisions"], 1);
             assert_eq!(m["duplicateBytes"], 0);
         }
@@ -562,7 +565,7 @@ fn matching_contents_cannot_mask_extra_revisions_or_a_lost_edit() -> Result<()> 
         device.vault.put(&target.path, target.bytes(edited));
         device.clock.run(async {
             device.observe(&target.path, Change::Modify).await?;
-            device.drain(true).await
+            device.transfer(Request::Push).await
         })?;
     }
     verify(&device, &expected, false)?;

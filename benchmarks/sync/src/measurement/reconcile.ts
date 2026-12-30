@@ -1,10 +1,10 @@
 import { createSyncAccess } from "@synch/sync-transport/access";
-import { InMemorySyncDiagnostics } from "@synch/sync-runtime/diagnostics";
 import { benchmarkSelection } from "./selection";
 import { createSyncEngine, InMemorySyncStore, SyncContentRuntime } from "@synch/sync-runtime/testing";
 import type { ScanWidths } from "../planning/profiles";
 import type { Fixture } from "../runners/fixtures";
 import { SyncMetrics } from "./metrics";
+import { fileCallbacks } from "../runners/runtime";
 import { FilesystemVault } from "../runners/vault";
 
 // The sum of individual operation latencies includes overlap between files.
@@ -141,13 +141,13 @@ async function verifyEntries(store: ScanStore, fixture: Fixture, reopen: boolean
       throw new Error("Unexpected local path or hash after reconcile");
     }
     if (reopen) {
-      if (row.dirty || row.pendingMutationId || row.remoteHash !== row.localHash || row.remotePath !== path) {
+      if (row.pendingStatus != null || row.pendingMutationId || row.remoteHash !== row.localHash || row.remotePath !== path) {
         throw new Error("Unexpected changes to a clean entry");
       }
       continue;
     }
-    if (!row.dirty || !row.pendingMutationId || mutations.has(row.pendingMutationId) ||
-        !row.pendingEncryptedMetadata || row.pendingBaseRevision !== 0 ||
+    if (row.pendingStatus !== "pending" || !row.pendingMutationId || mutations.has(row.pendingMutationId) ||
+        !row.pendingEncryptedMetadata || row.baseRevision !== 0 ||
         row.pendingStatus !== "pending" || row.pendingOp !== "upsert" || row.pendingHash !== row.localHash) {
       throw new Error("Incorrect pending mutation after reconcile");
     }
@@ -174,7 +174,8 @@ export async function measureReconcile(directory: string, fixture: Fixture, widt
     vaultAdapter: vault, vaultConfigSource: { listFiles: async () => [] }, changeSource: { start() {} },
     getRemoteVaultKey: () => key, getConfigDir: () => ".obsidian",
     ...benchmarkSelection,
-    hasActiveRemoteVaultSession: () => true, diagnostics: new InMemorySyncDiagnostics("benchmark"),
+    hasActiveRemoteVaultSession: () => true,
+    ...fileCallbacks(unexpected, unexpected),
     onSyncError: unexpected, notifySyncConflict: unexpected, notifyRollbackDetected: unexpected,
     setSyncProgress() {}, setSyncStatus() {}, setStorageStatus() {},
   });

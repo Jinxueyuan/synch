@@ -34,11 +34,46 @@ pnpm -C apps/api test:e2e:bun
 pnpm -C apps/api typecheck
 ```
 
+Run `pnpm -C apps/api test:gc` for the focused GC suite. The planner tests
+use plain values. Engine tests advance a virtual clock and use temporary SQLite
+databases. A pass freezes expiry at its start and rechecks references inside
+the claim transaction. New grace periods and retries start at claim time.
+
 For UI changes, also run `pnpm -C apps/api test:web`.
 
-Import from `bun:test` for unit, web and self-hosted E2E tests. Cloudflare
-integration tests run in workerd with `@cloudflare/vitest-plugin`. Keep
-`vitest` imports in those tests and the helpers they use, which Bun also supports.
+### Cloudflare integration tests
+
+Use `bun:test` in all suites, including shared helpers. Run the Cloudflare
+suite from a monorepo checkout. On a fresh checkout, build the public assets
+first with `pnpm -C apps/api build:public` if you skipped the unit tests.
+
+```sh
+pnpm test:api
+pnpm test:api sharing/
+pnpm test:api sync-do/routes.test.ts -t "fixed heartbeat"
+```
+
+Add `*.test.ts` files to the relevant [integration](test/integration) directory
+(`auth`, `billing`, `sharing`, `sync-do`, `v3` or `vaults`). Cases in one file
+share storage, so create fresh accounts and vaults for each case.
+
+Use [Cloudflare helpers](test/helpers/cloudflare) for Worker bindings,
+authenticated requests and WebSocket cleanup. See [vaults.test.ts](test/integration/vaults/vaults.test.ts)
+for examples of `asUser` and `readJson`. [Coordinator fixtures](test/helpers/coordinator)
+support storage and engine tests. Put V3 scenarios shared by Cloudflare and
+the self-hosted server in [v3/checks](test/helpers/v3/checks).
+
+[The Bun loader](../../packages/cloudflare-test/README.md) registers each case
+with Bun and runs its body in the same workerd isolate as the managed Worker.
+Each file gets fresh local bindings from [test/wrangler.jsonc](test/wrangler.jsonc).
+The four Bun workers use [recorded file durations](test/cloudflare-timings.json)
+to start long files early. To refresh the durations after changing the suite,
+run `pnpm test:api --update-timings` without a file or name filter.
+
+[Test setup](test/setup.ts) supplies test credentials and runs the vault client
+in Bun. Import Durable Object and scheduled helpers from
+`@synch/cloudflare-test/worker`. The standalone deployment needs no workspace
+packages.
 
 ### Docker upgrade checks
 

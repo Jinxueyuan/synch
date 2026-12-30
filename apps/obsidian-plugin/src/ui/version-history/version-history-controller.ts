@@ -19,11 +19,11 @@ import {
   type HistoryRequestSource,
   type VersionHistoryViewState,
 } from "./version-history-view";
-import type { EntryVersion, SyncHistory } from "@synch/sync-runtime";
+import type { DeletedEntryRef, EntryVersion, SyncHistory } from "@synch/sync-runtime";
 
 export interface SynchVersionHistoryControllerDeps {
   plugin: Plugin;
-  syncController: SyncHistory;
+  history: SyncHistory;
   getSyncFileRules: () => SyncFileRules;
   hasAuthenticatedSession: () => boolean;
   hasConnectedRemoteVault: () => boolean;
@@ -141,11 +141,7 @@ export class SynchVersionHistoryController
       };
     }
 
-    const page = await this.deps.syncController.listEntryVersionsForPath(
-      file.path,
-      before,
-      limit,
-    );
+    const page = await this.deps.history.versions.list(file.path, { before, limit });
     if (!page) {
       return {
         status: "not_synced",
@@ -185,7 +181,7 @@ export class SynchVersionHistoryController
 
   async restoreActiveFileVersion(versionId: string): Promise<void> {
     const { file, version } = this.requireActiveVersion(versionId, "restoring");
-    await this.deps.syncController.restoreEntryVersionForPath(file.path, version);
+    await this.deps.history.versions.restore(file.path, version);
     this.deps.refreshUi();
   }
 
@@ -198,9 +194,7 @@ export class SynchVersionHistoryController
       throw new Error("Connect and sign in before clearing version history.");
     }
 
-    const clearedCount = await this.deps.syncController.clearEntryVersionsForPath(
-      file.path,
-    );
+    const clearedCount = await this.deps.history.versions.clear(file.path);
     this.activeFileVersionsById.clear();
     this.deps.refreshUi();
     return clearedCount;
@@ -208,7 +202,7 @@ export class SynchVersionHistoryController
 
   async previewActiveFileVersion(versionId: string): Promise<SynchVersionPreview> {
     const { file, version } = this.requireActiveVersion(versionId, "previewing");
-    const preview = await this.deps.syncController.previewEntryVersionForPath(
+    const preview = await this.deps.history.versions.preview(
       file.path,
       version,
     );
@@ -235,7 +229,7 @@ export class SynchVersionHistoryController
   ): Promise<SynchDeletedFilesPage> {
     this.requireConnectionForDeletedFiles("viewing");
 
-    const page = await this.deps.syncController.listDeletedEntries(before, limit);
+    const page = await this.deps.history.deleted.list({ before, limit });
     return {
       files: page.entries,
       hasMore: page.hasMore,
@@ -248,7 +242,7 @@ export class SynchVersionHistoryController
   ): Promise<SynchDeletedFilesRestoreResult> {
     this.requireConnectionForDeletedFiles("restoring");
 
-    const result = await this.deps.syncController.restoreDeletedEntries(
+    const result = await this.deps.history.deleted.restore(
       files.map(deletedEntryTarget),
     );
     this.deps.refreshUi();
@@ -260,7 +254,7 @@ export class SynchVersionHistoryController
   ): Promise<SynchDeletedFilesPurgeResult> {
     this.requireConnectionForDeletedFiles("purging");
 
-    const result = await this.deps.syncController.purgeDeletedEntries(
+    const result = await this.deps.history.deleted.purge(
       files.map(deletedEntryTarget),
     );
     this.deps.refreshUi();
@@ -273,7 +267,7 @@ export class SynchVersionHistoryController
   ): Promise<SynchVersionPreview> {
     this.requireConnectionForDeletedFiles("previewing");
 
-    return await this.deps.syncController.previewDeletedEntry(entryId, fallbackPath);
+    return await this.deps.history.deleted.preview(entryId, fallbackPath);
   }
 
   private requireConnectionForDeletedFiles(action: "viewing" | "restoring" | "purging" | "previewing"): void {
@@ -333,6 +327,6 @@ function toSynchEntryVersion(version: EntryVersion): SynchEntryVersion {
   };
 }
 
-function deletedEntryTarget({ entryId, revision }: SynchDeletedFile) {
+function deletedEntryTarget({ entryId, revision }: SynchDeletedFile): DeletedEntryRef {
   return { entryId, revision };
 }

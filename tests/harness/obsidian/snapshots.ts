@@ -1,5 +1,6 @@
-import { it, expect } from "bun:test";
+import { it, expect, vi } from "bun:test";
 import { waitForAutomaticSync } from "../world";
+import { expectSubmittedUpload } from "../observations";
 import { sample } from "../sample";
 import { MiB, path, changes, newBytes, hash, encode } from "./context";
 import type { Context, Replica } from "./context";
@@ -35,28 +36,60 @@ function varyReadMtime({ adapter }: Replica["vault"], path: string, alternate?: 
   };
 }
 
+async function reportModify(device: Replica["device"], { adapter }: Replica["vault"], path: string) {
+  const currentStat = () => adapter.statFile(path);
+  await device.change({
+    operation: "modify", path,
+    file: { stat: await currentStat(), currentStat, readBytes: () => adapter.readBytes(path) },
+  });
+}
+
 export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
-  it("reads once per snapshot across discovery, upload and live verification", async () => {
+  async function expectRemote(remote: Replica["remote"], path: string, bytes: Uint8Array) {
+    const peer = await setup(undefined, { remote });
+    await peer.runtime.pullOnlyOnce();
+    expect(await peer.vault.adapter.readBytes(path)).toEqual(bytes);
+  }
+
+  it("shares the discovery snapshot through upload and commit", async () => {
     const { device, vault, runtime, store } = await setup();
-    const bytes = sample();
-    await vault.save(path, bytes);
-    const upload = { api: "adapter", size: bytes.length } as const;
-    const expected: typeof vault.reads = [{ api: "vault", size: bytes.length }, upload];
-    const sync = await device.network.controls.during("commit", () => runtime.syncOnce(undefined), () => {
-      // V3 plans both blocks from one buffer, then verifies the live file.
-      if (protocol === "v3") expected.push(upload);
-      expect(vault.reads).toEqual(expected);
-    });
-    expect(sync.complete).toBe(true);
-    expect(device.errors).toEqual([]);
-    const [rows] = await store.readEntries(["all"]);
-    expect(rows).toHaveLength(1);
-    expect(rows[0].baseV3?.contentRef?.rootKind).toBe(protocol === "v3" ? "manifest" : undefined);
-    expect(rows[0].baseHash).toBe(hash(bytes));
-    if (protocol === "v3") expected.push(upload); // receipt verification
-    expect(vault.reads).toEqual(expected);
+    for (const [baseRevision, bytes] of [sample(), encode("edited")].entries()) {
+      const accepted = await store.readEntries(["all"]);
+      vault.reads.length = 0;
+      await vault.save(path, bytes);
+      await runtime.reconcileOnce();
+      expect(await store.readEntries(["all"])).toEqual(accepted);
+      expect(await store.listDirtyEntries()).toMatchObject([{ baseRevision, hash: hash(bytes) }]);
+      const sync = await device.network.controls.during("commit", () => runtime.syncOnce(undefined), async () => {
+        const [submitted] = await store.readEntries(["all"]);
+        expect(submitted).toMatchObject([{ baseRevision, pendingHash: hash(bytes) }]);
+        expectSubmittedUpload(submitted[0], protocol);
+      });
+      expect(sync.complete).toBe(true);
+      expect(device.errors).toEqual([]);
+      const [rows] = await store.readEntries(["all"]);
+      expect(rows).toMatchObject([{ baseRevision: baseRevision + 1, baseHash: hash(bytes) }]);
+      expect(rows[0].pendingStatus).toBeUndefined();
+      const rootKind = baseRevision === 0 ? "manifest" : "block";
+      expect(rows[0].baseV3?.contentRef?.rootKind).toBe(protocol === "v3" ? rootKind : undefined);
+      expect(vault.reads).toEqual([{ api: "vault", size: bytes.length }]);
+    }
     expect(runtime.admissionMetrics()?.peakLegacyOverageBytes).toBe(0);
     expect(runtime.admissionMetrics()?.peakExclusiveOverageBytes).toBe(0);
+  });
+
+  it("retains all small notes while other scan reads wait for workers", async () => {
+    const { vault, runtime, store, device } = await setup();
+    const count = 48;
+    for (let i = 0; i < count; i++) await vault.save(`notes/${i}.md`, encode(`note-${i}`));
+    await runtime.reconcileOnce();
+    expect(vault.reads).toHaveLength(count);
+    vault.reads.length = 0;
+    expect((await runtime.syncOnce(undefined)).complete).toBe(true);
+    expect(vault.reads).toEqual([]);
+    expect(await store.getCursor()).toBe(count);
+    expect(await store.listDirtyEntries(10)).toEqual([]);
+    expect(device.errors).toEqual([]);
   });
 
   it("syncs files at the bulk limit and one byte above alongside a note", async () => {
@@ -73,7 +106,7 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     const [rows] = await store.readEntries(["all"]);
     expect(rows).toHaveLength(3);
     expect(rows.map(row => row.localPath)).toEqual(expect.arrayContaining(["note.md", path, "large.png"]));
-    expect(rows.every(row => !row.dirty)).toBe(true);
+    expect(rows.every(row => row.pendingStatus == null)).toBe(true);
     expect(await vault.adapter.exists("large.png")).toBe(true);
     const metrics = runtime.admissionMetrics()!;
     expect(metrics.peakChargedBytes).toBeGreaterThanOrEqual(bulk);
@@ -93,8 +126,10 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     expect(device.errors).toEqual([]);
     expect(vault.reads.some(read => read.size === 3 * MiB)).toBe(true);
     const [rows] = await store.readEntries(["all"]);
-    expect(rows.find(row => row.localPath === "note.md")).toMatchObject({ baseRevision: 1, dirty: false });
-    expect(rows.find(row => row.localPath === path)).toMatchObject({ dirty: false, baseRevision: 1, baseHash: hash(new Uint8Array(3 * MiB)) });
+    expect(rows.find(row => row.localPath === "note.md")?.pendingStatus).toBeUndefined();
+    expect(rows.find(row => row.localPath === "note.md")).toMatchObject({ baseRevision: 1 });
+    expect(rows.find(row => row.localPath === path)?.pendingStatus).toBeUndefined();
+    expect(rows.find(row => row.localPath === path)).toMatchObject({ baseRevision: 1, baseHash: hash(new Uint8Array(3 * MiB)) });
     expect(await vault.adapter.getFileSize(path)).toBe(3 * MiB);
   });
 
@@ -106,6 +141,7 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     await first.vault.save(name, original);
     await first.runtime.reconcileOnce();
     expect(await first.store.listDirtyEntries(10)).toHaveLength(1);
+    expect(await first.store.readEntries(["all"])).toEqual([[]]);
     await first.close();
     const sender = await setup(bulk, first);
     expect((await sender.runtime.syncOnce(undefined)).complete, String(sender.device.errors)).toBe(true);
@@ -115,12 +151,11 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     expect(hash(await peer.vault.adapter.readBytes(name))).toBe(hash(original));
     const edited = original.slice();
     edited[0] = 66;
+    const accepted = await peer.store.readEntries(["all"]);
     await peer.vault.save(name, edited);
-    const adapter = peer.vault.adapter;
-    await peer.device.change({ operation: "modify", path: name, file: {
-      stat: await adapter.statFile(name), currentStat: () => adapter.statFile(name), readBytes: () => adapter.readBytes(name),
-    } });
+    await reportModify(peer.device, peer.vault, name);
     expect(await peer.store.listDirtyEntries(10)).toMatchObject([{ hash: hash(edited) }]);
+    expect(await peer.store.readEntries(["all"])).toEqual(accepted);
     await peer.close();
     const next = await setup(bulk, peer);
     expect((await next.runtime.syncOnce(undefined)).complete, String(next.device.errors)).toBe(true);
@@ -190,15 +225,16 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     await vault.save(path, encode("waiting"));
     await vault.save("other.md", encode("ready"));
     const restore = varyListingMtime(vault, path);
-    await runtime.startScheduledSync();
+    await runtime.startAutoSync();
     await runtime.drain();
     expect(await sender.store.getCursor()).toBe(1);
-    expect(device.diagnostics.getSnapshot().text).toContain('stage="scan" check="listing"');
+    expect(device.snapshots).toContainEqual(expect.objectContaining({
+      type: "file_snapshot_changed", stage: "scan", check: "listing",
+    }));
     restore();
     await waitForAutomaticSync([device], 2, 5000);
-    const log = device.diagnostics.getSnapshot().text;
-    expect(log.match(/sync_started source="snapshot_retry"/g)).toHaveLength(1);
-    expect(log).not.toContain("retry_scheduled");
+    expect(device.starts.filter(source => source === "snapshot_retry")).toHaveLength(1);
+    expect(device.notices.some(event => event.type === "retry_scheduled")).toBe(false);
     const peer = await setup(undefined, { remote: sender.remote });
     await peer.runtime.pullOnlyOnce();
     expect(await peer.vault.adapter.readBytes(path)).toEqual(encode("waiting"));
@@ -209,18 +245,16 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
   it("recovers a deferred watcher read even when the editor sends no more events", async () => {
     const { vault, runtime, device, remote } = await setup();
     await vault.save(path, encode("draft"));
-    await runtime.startScheduledSync();
+    await runtime.startAutoSync();
     await runtime.drain();
     await runtime.reconcileOnce();
     // The editor replaces five bytes without advancing the indexed mtime.
     await vault.adapter.writeBinary(path, encode("fresh"));
     const restore = varyReadMtime(vault, path, encode("other"));
-    const currentStat = () => vault.adapter.statFile(path);
-    await device.change({
-      operation: "modify", path,
-      file: { stat: await currentStat(), currentStat, readBytes: () => vault.adapter.readBytes(path) },
-    });
-    expect(device.diagnostics.getSnapshot().text).toContain('stage="event" check="content"');
+    await reportModify(device, vault, path);
+    expect(device.snapshots).toContainEqual(expect.objectContaining({
+      type: "file_snapshot_changed", stage: "event", check: "content",
+    }));
     restore();
     await waitForAutomaticSync([device], 2, 5000);
     const peer = await setup(undefined, { remote });
@@ -229,49 +263,131 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     expect(device.errors).toEqual([]);
   });
 
-  for (const watcher of ["immediate", "delayed"]) {
-    it.runIf(protocol === "v3")(`syncs a save during upload with ${watcher} watcher delivery`, async () => {
-      const { vault, runtime, device, remote, store } = await setup();
-      const name = "note.md";
-      await vault.save(name, encode("draft"));
-      const currentStat = () => vault.adapter.statFile(name);
-      await device.network.controls.during("upload", async () => {
-        await runtime.startScheduledSync();
-        await runtime.drain();
-      }, async () => {
-        // The adapter can replace the contents without changing size or mtime.
-        await vault.adapter.writeBinary(name, encode("final"));
-        if (watcher === "delayed") return;
-        await device.change({
-          operation: "modify", path: name,
-          file: { stat: await currentStat(), currentStat, readBytes: () => vault.adapter.readBytes(name) },
-        });
-      });
-      await waitForAutomaticSync([device], 1, 5000);
-      expect(await store.getCursor()).toBe(1);
-      expect(device.errors).toEqual([]);
-      const peer = await setup(undefined, { remote });
-      await peer.runtime.pullOnlyOnce();
-      expect(await peer.vault.adapter.readBytes(name)).toEqual(encode("final"));
-    });
-  }
-
-  it("retries an unstable upload using the latest local bytes without another watcher event", async () => {
+  it("discards the draft on a save event during upload", async () => {
     const { vault, runtime, device, remote, store } = await setup();
-    await vault.save(path, encode("kept"));
-    await runtime.reconcileOnce();
-    const restore = varyReadMtime(vault, path, encode("edit"));
-    await runtime.startScheduledSync();
-    await runtime.drain();
-    expect(await store.getCursor()).toBe(0);
-    expect(device.diagnostics.getSnapshot().text).toContain('stage="upload" check="content"');
-    restore();
-    await vault.save(path, encode("latest"));
+    const name = "note.md";
+    const saved = encode("final");
+    await vault.save(name, encode("draft"));
+    await device.network.controls.during("upload", async () => {
+      await runtime.startAutoSync();
+      await runtime.drain();
+    }, async () => {
+      // A direct write leaves Obsidian's indexed size and mtime unchanged.
+      await vault.adapter.writeBinary(name, saved);
+      await reportModify(device, vault, name);
+    });
     await waitForAutomaticSync([device], 1, 5000);
+    expect(await store.getCursor()).toBe(1);
+    const [rows] = await store.readEntries(["all"]);
+    expect(rows).toMatchObject([{ baseRevision: 1, baseHash: hash(saved) }]);
+    expect(device.errors).toEqual([]);
+    await expectRemote(remote, name, saved);
+  });
+
+  it("keeps the submitted record intact when a save arrives during commit", async () => {
+    const { vault, runtime, device, remote, store } = await setup();
+    const name = "note.md";
+    const draft = encode("draft");
+    const saved = encode("final");
+    await vault.save(name, draft);
+    await device.network.controls.during("commit", () => runtime.syncOnce(undefined), async () => {
+      const submitted = await store.readEntries(["all"]);
+      expect(submitted).toMatchObject([[{ pendingHash: hash(draft) }]]);
+      expectSubmittedUpload(submitted[0][0], protocol);
+      await vault.save(name, saved);
+      await reportModify(device, vault, name);
+      expect(await store.readEntries(["all"])).toEqual(submitted);
+      expect(await store.listDirtyEntries()).toHaveLength(1);
+    });
+    await runtime.syncOnce(undefined);
+    expect(device.errors).toEqual([]);
+    expect(await store.getCursor()).toBe(2);
+    expect(await store.listDirtyEntries()).toEqual([]);
+    await expectRemote(remote, name, saved);
+  });
+
+  it("reuses the event hash and owns the buffer even when the adapter reuses its view", async () => {
+    const { vault, device, runtime, content, remote, store } = await setup();
+    await runtime.reconcileOnce();
+    const name = "note.md";
+    const original = encode("first");
+    const view = original.slice();
+    await vault.save(name, original);
+    const currentStat = () => vault.adapter.statFile(name);
+    const digest = vi.spyOn(content, "hashAndReturnBytes");
+    const readBytes = vi.fn(async () => view);
+    await device.change({ operation: "create", path: name, file: { stat: await currentStat(), currentStat, readBytes } });
+    view.fill(0);
+    expect((await runtime.syncOnce(undefined)).complete).toBe(true);
+    expect(await store.getCursor()).toBe(1);
+    await runtime.reconcileOnce();
+    expect(readBytes).toHaveBeenCalledTimes(1);
+    expect(digest).toHaveBeenCalledTimes(1);
+    expect(vault.reads).toEqual([]);
+    await expectRemote(remote, name, original);
+  });
+
+  it.each(["final", "longer"])("recovers a missed save of %s on the next scan without checking at commit", async text => {
+    const { vault, runtime, store, device, remote } = await setup();
+    const name = "note.md";
+    const draft = encode("draft");
+    const replacement = encode(text);
+    await vault.save(name, draft);
+    const stat = vi.spyOn(vault.adapter, "statFile");
+    const size = vi.spyOn(vault.adapter, "getFileSize");
+    await device.network.controls.during("upload", () => runtime.syncOnce(undefined), async () => {
+      await vault.save(name, replacement);
+      stat.mockClear();
+      size.mockClear();
+    });
+    expect(stat).not.toHaveBeenCalled();
+    expect(size).not.toHaveBeenCalled();
+    expect(vault.reads).toEqual([{ api: "vault", size: draft.length }]);
+    expect(await store.getCursor()).toBe(1);
+    expect(await store.listDirtyEntries(10)).toEqual([]);
+    const [rows] = await store.readEntries(["all"]);
+    expect(rows).toMatchObject([{ baseHash: hash(draft), baseRevision: 1 }]);
+    await runtime.reconcileOnce();
+    expect(await store.listDirtyEntries(10)).toHaveLength(1);
+    await runtime.syncOnce(undefined);
+    expect(await store.getCursor()).toBe(2);
+    await expectRemote(remote, name, replacement);
+  });
+
+  it("reconciles a missed deletion after the commit without restoring the file", async () => {
+    const { vault, runtime, device, store, remote } = await setup();
+    const name = "removed.md";
+    await vault.save(name, encode("draft"));
+    await device.network.controls.during("commit", () => runtime.syncOnce(undefined), () => vault.remove(name));
+    expect(await store.getCursor()).toBe(1);
+    expect(vault.reads).toEqual([{ api: "vault", size: 5 }]);
+    expect(await vault.adapter.exists(name)).toBe(false);
+    await runtime.reconcileOnce();
+    expect(await store.listDirtyEntries(10)).toMatchObject([{ op: "delete" }]);
+    await runtime.syncOnce(undefined);
+    expect(await store.getCursor()).toBe(2);
+    expect(await vault.adapter.exists(name)).toBe(false);
     const peer = await setup(undefined, { remote });
     await peer.runtime.pullOnlyOnce();
-    expect(await peer.vault.adapter.readBytes(path)).toEqual(encode("latest"));
-    expect(device.errors).toEqual([]);
+    expect(await peer.store.getCursor()).toBe(2);
+    expect(await peer.vault.adapter.exists(name)).toBe(false);
+  });
+
+  it("trusts unchanged metadata until an event supplies the missed same-size edit", async () => {
+    const { vault, runtime, store, device, remote } = await setup();
+    const name = "same.md";
+    await vault.save(name, encode("draft"));
+    await device.network.controls.during("upload", () => runtime.syncOnce(undefined), async () => {
+      await vault.adapter.writeBinary(name, encode("final"));
+    });
+    expect(await store.getCursor()).toBe(1);
+    await runtime.reconcileOnce();
+    expect(vault.reads).toEqual([{ api: "vault", size: 5 }]);
+    expect(await store.listDirtyEntries(10)).toEqual([]);
+    await reportModify(device, vault, name);
+    await runtime.syncOnce(undefined);
+    expect(await store.getCursor()).toBe(2);
+    await expectRemote(remote, name, encode("final"));
   });
 
   async function pendingNoteDownload() {
@@ -291,10 +407,12 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
   it("retries a deferred download without a new remote revision", async () => {
     const { peer, name } = await pendingNoteDownload();
     const restore = varyReadMtime(peer.vault, name, encode("other"));
-    await peer.runtime.startScheduledSync();
+    await peer.runtime.startAutoSync();
     await peer.runtime.drain();
     expect(await peer.store.getCursor()).toBe(1);
-    expect(peer.device.diagnostics.getSnapshot().text).toContain('stage="verify" check="content"');
+    expect(peer.device.snapshots).toContainEqual(expect.objectContaining({
+      type: "file_snapshot_changed", stage: "verify", check: "content",
+    }));
     restore();
     await waitForAutomaticSync([peer.device], 2, 5000);
     expect(await peer.vault.adapter.readBytes(name)).toEqual(encode("second"));
@@ -310,9 +428,10 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     expect(first.complete).toBe(false);
     expect(first.scan).toMatchObject({ filesScanned: 2, filesQueuedForUpsert: 1, filesQueuedForDelete: 0 });
     expect(device.errors).toEqual([]);
-    const log = device.diagnostics.getSnapshot().text;
-    expect(log).toContain('file_snapshot_changed path="sample.png" stage="scan" check="listing"');
-    expect(log).not.toContain("retry_scheduled");
+    expect(device.snapshots).toContainEqual(expect.objectContaining({
+      type: "file_snapshot_changed", path: "sample.png", stage: "scan", check: "listing",
+    }));
+    expect(device.notices.some(event => event.type === "retry_scheduled")).toBe(false);
     const peer = await setup(undefined, { remote });
     await peer.runtime.pullOnlyOnce();
     expect(await peer.vault.adapter.exists(path)).toBe(false);
@@ -346,25 +465,27 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     await sender.vault.save(path, encode("new attachment"));
     expect((await sender.runtime.syncOnce(undefined)).complete).toBe(true);
     const next = await setup(undefined, peer);
-    await next.runtime.startScheduledSync();
+    await next.runtime.startAutoSync();
     await next.runtime.drain();
     expect(await next.vault.adapter.readBytes("note.md")).toEqual(encode("updated"));
     expect(await next.vault.adapter.readBytes(path)).toEqual(encode("new attachment"));
     expect(await next.store.getCursor()).toBe(3);
-    expect(sender.device.diagnostics.getSnapshot().text).toContain(
-      'INFO file_snapshot_reverified path="note.md" stage="scan"',
-    );
-    expect(next.device.diagnostics.getSnapshot().text).toMatch(
-      /INFO file_snapshot_reverified path="note\.md" stage="verify" expectedCtime=\d+ actualCtime=\d+ hashMatched=true/,
-    );
+    expect(sender.device.snapshots).toContainEqual(expect.objectContaining({
+      type: "file_snapshot_reverified", path: "note.md", stage: "scan",
+    }));
+    expect(next.device.snapshots).toContainEqual(expect.objectContaining({
+      type: "file_snapshot_reverified", path: "note.md", stage: "verify",
+      expectedCtime: expect.any(Number), actualCtime: expect.any(Number), hashMatched: true,
+    }));
     for (const { device } of [sender, peer, next]) {
       expect(device.errors).toEqual([]);
-      expect(device.diagnostics.getSnapshot().text).not.toMatch(/file_snapshot_changed|retry_scheduled/);
+      expect(device.snapshots.some(event => event.type === "file_snapshot_changed")).toBe(false);
+      expect(device.notices.some(event => event.type === "retry_scheduled")).toBe(false);
     }
   });
 
   it("uploads and downloads a note when only mtime changes during verification", async () => {
-    const sender = await setup();
+    let sender = await setup();
     const peer = await setup(undefined, { remote: sender.remote });
     const name = "note.md";
     await sender.vault.save(name, encode("first"));
@@ -375,6 +496,8 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
 
     await sender.vault.save(name, encode("second"));
     await sender.runtime.reconcileOnce();
+    await sender.close();
+    sender = await setup(undefined, sender);
     varyReadMtime(sender.vault, name);
     varyReadMtime(peer.vault, name);
     expect((await sender.runtime.syncOnce(undefined)).complete).toBe(true);
@@ -383,34 +506,14 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     expect(await peer.store.getCursor()).toBe(2);
     for (const { device } of [sender, peer]) {
       expect(device.errors).toEqual([]);
-      const log = device.diagnostics.getSnapshot().text;
-      expect(log).toMatch(/file_snapshot_reverified path="note\.md" stage="(upload|verify)" expectedMtime=\d+ actualMtime=\d+ hashMatched=true/);
-      expect(log).not.toMatch(/file_snapshot_changed|retry_scheduled/);
+      if (device === sender.device) expect(device.snapshots).toEqual([]);
+      else expect(device.snapshots).toContainEqual(expect.objectContaining({
+        type: "file_snapshot_reverified", path: "note.md", stage: expect.stringMatching(/^(upload|verify)$/),
+        expectedMtime: expect.any(Number), actualMtime: expect.any(Number), hashMatched: true,
+      }));
+      expect(device.snapshots.some(event => event.type === "file_snapshot_changed")).toBe(false);
+      expect(device.notices.some(event => event.type === "retry_scheduled")).toBe(false);
     }
-  });
-
-  it("defers an unstable upload and publishes the other file without a global retry", async () => {
-    const { runtime, vault, store, device, remote } = await setup();
-    const bytes = encode("kept");
-    await vault.save(path, bytes);
-    await runtime.reconcileOnce();
-    const restore = varyReadMtime(vault, path, encode("edit"));
-    await vault.save("other.md", encode("ready"));
-    expect((await runtime.syncOnce(undefined)).complete).toBe(false);
-    expect(device.errors).toEqual([]);
-    const log = device.diagnostics.getSnapshot().text;
-    expect(log).toContain('file_snapshot_changed path="sample.png"');
-    expect(log).toMatch(/check="content" expectedMtime=\d+ actualMtime=\d+/);
-    expect(log).not.toContain("retry_scheduled");
-    const [rows] = await store.readEntries(["all"]);
-    expect(rows.find(row => row.localPath === path)).toMatchObject({ dirty: true, pendingBaseRevision: 0 });
-    expect(rows.find(row => row.localPath === "other.md")).toMatchObject({ baseRevision: 1, dirty: false });
-    restore();
-    expect((await runtime.syncOnce(undefined)).complete).toBe(true);
-    const peer = await setup(undefined, { remote });
-    await peer.runtime.pullOnlyOnce();
-    expect(await peer.vault.adapter.readBytes(path)).toEqual(bytes);
-    expect(await peer.vault.adapter.readBytes("other.md")).toEqual(encode("ready"));
   });
 
   it("defers an unstable download without advancing past it and resumes after restart", async () => {
@@ -421,7 +524,9 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     const restore = varyReadMtime(peer.vault, name, encode("other"));
     await peer.runtime.syncOnce(undefined);
     expect(peer.device.errors).toEqual([]);
-    expect(peer.device.diagnostics.getSnapshot().text).toContain('file_snapshot_changed path="note.md" stage="verify" check="content"');
+    expect(peer.device.snapshots).toContainEqual(expect.objectContaining({
+      type: "file_snapshot_changed", path: "note.md", stage: "verify", check: "content",
+    }));
     expect(await adapter.readBytes(name)).toEqual(encode("first"));
     expect(await adapter.readBytes("other.md")).toEqual(encode("other"));
     expect(await peer.store.getCursor()).toBe(1);
@@ -431,29 +536,6 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     await next.runtime.syncOnce(undefined);
     expect(await adapter.readBytes(name)).toEqual(encode("second"));
     expect(await next.store.getCursor()).toBe(3);
-  });
-
-  it("defers a snapshot backed by a larger allocation without blocking another note", async () => {
-    const { runtime, vault, store, device } = await setup();
-    await vault.save(path, Uint8Array.of(1, 2, 3));
-    await runtime.reconcileOnce();
-    const read = vault.adapter.readBytes.bind(vault.adapter);
-    vault.adapter.readBytes = async name => {
-      const bytes = await read(name);
-      if (name !== path) return bytes;
-      const backing = new Uint8Array(bytes.length + 1);
-      backing.set(bytes);
-      return backing.subarray(0, bytes.length);
-    };
-    await vault.save("note.md", Uint8Array.of(65));
-    await runtime.syncOnce(undefined);
-    expect(device.errors).toEqual([]);
-    const [rows] = await store.readEntries(["all"]);
-    expect(rows.find(row => row.localPath === "note.md")).toMatchObject({ baseRevision: 1, dirty: false });
-    expect(rows.find(row => row.localPath === path)).toMatchObject({ dirty: true, pendingBaseRevision: 0 });
-    vault.adapter.readBytes = read;
-    expect((await runtime.syncOnce(undefined)).complete).toBe(true);
-    expect(await store.listDirtyEntries(10)).toEqual([]);
   });
 
   it.each([...changes, "removal"])("rechecks %s while waiting for bytes", async change => {
@@ -486,18 +568,18 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     }
     if (change === "removal") {
       expect(await edit).toBe("ignored");
-      expect(device.diagnostics.getSnapshot().text).toContain('stage="event" check="missing"');
+      expect(device.snapshots).toContainEqual(expect.objectContaining({
+        type: "file_snapshot_changed", stage: "event", check: "missing",
+      }));
       expect(vault.reads).toEqual([]);
       expect(await store.listDirtyEntries(10)).toEqual([]);
       return;
     }
     await edit;
     expect(vault.reads).toEqual([{ api: "adapter", size: changed.length }]);
-    expect(await store.readEntries(["all"])).toMatchObject([[{ pendingHash: hash(changed), dirty: true }]]);
+    expect(await store.listDirtyEntries()).toMatchObject([{ hash: hash(changed), op: "upsert" }]);
     expect((await runtime.syncOnce(undefined)).complete).toBe(true);
-    const peer = await setup(undefined, { remote });
-    await peer.runtime.pullOnlyOnce();
-    expect(await peer.vault.adapter.readBytes(path)).toEqual(changed);
+    await expectRemote(remote, path, changed);
   });
 
   it.each(changes)("rejects %s during a read and rescans the new file", async change => {
@@ -507,8 +589,7 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     vault.duringNextRead(() => vault.save(path, changed, change === "replacement"));
     await runtime.reconcileOnce();
     expect(vault.reads.map(read => read.size)).toEqual([3, changed.length]);
-    const [rows] = await store.readEntries(["all"]);
-    expect(rows).toMatchObject([{ pendingHash: hash(changed), dirty: true }]);
+    expect(await store.listDirtyEntries()).toMatchObject([{ hash: hash(changed), op: "upsert" }]);
   });
 
   it("does not infer a deletion if the file disappears during a scan", async () => {
@@ -519,18 +600,21 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     vault.duringNextRead(() => vault.remove(path));
     expect(await runtime.reconcileOnce()).toMatchObject({ filesQueuedForDelete: 0, filesQueuedForUpsert: 0 });
     const [rows] = await store.readEntries(["all"]);
-    expect(rows).toMatchObject([{ dirty: false, baseRevision: 1, baseDeleted: false }]);
+    expect(rows[0].pendingStatus).toBeUndefined();
+    expect(rows).toMatchObject([{ baseRevision: 1, baseDeleted: false }]);
     expect(await store.listDirtyEntries(10)).toEqual([]);
   });
 
-  it("never publishes bytes replaced during the upload read", async () => {
-    const { runtime, vault, store, device } = await setup();
-    await vault.save(path, new Uint8Array(3));
-    await runtime.reconcileOnce();
+  it("never publishes bytes replaced during the restart scan", async () => {
+    const initial = await setup();
+    await initial.vault.save(path, new Uint8Array(3));
+    await initial.runtime.reconcileOnce();
+    await initial.close();
+    const { runtime, vault, store, device } = await setup(undefined, initial);
     const changed = Uint8Array.of(1, 2, 3);
     vault.duringNextRead(() => vault.save(path, changed, true));
     const first = await runtime.syncOnce(undefined);
-    expect(vault.reads[1].api).toBe("adapter");
+    expect(vault.reads[1].api).toBe("vault");
     if (!first.complete) {
       expect(device.network.uploads).toEqual([]);
       expect(await store.readSyncConnection()).toMatchObject({ lastPulledCursor: 0 });
@@ -538,7 +622,8 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
       expect((await runtime.syncOnce(undefined)).complete).toBe(true);
     }
     const [rows] = await store.readEntries(["all"]);
-    expect(rows).toMatchObject([{ baseRevision: 1, baseHash: hash(changed), dirty: false }]);
+    expect(rows[0].pendingStatus).toBeUndefined();
+    expect(rows).toMatchObject([{ baseRevision: 1, baseHash: hash(changed) }]);
     expect(await vault.adapter.readBytes(path)).toEqual(changed);
   });
 
@@ -552,7 +637,8 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
       expect(runtime.admissionMetrics()?.peakExclusiveOverageBytes).toBe(8 * MiB + 3 * 33);
       expect(runtime.admissionMetrics()?.peakLegacyOverageBytes).toBe(0);
       const [rows] = await store.readEntries(["all"]);
-      expect(rows).toMatchObject([{ baseRevision: 1, baseHash: hash(bytes), dirty: false }]);
+      expect(rows[0].pendingStatus).toBeUndefined();
+      expect(rows).toMatchObject([{ baseRevision: 1, baseHash: hash(bytes) }]);
     });
   } else {
     it("installs a large v2 envelope through the Obsidian adapter and checks the live file", async () => {
@@ -570,7 +656,7 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
       expect(metrics.peakLegacyOverageBytes).toBe(0);
     });
 
-    it.each([3, 10 * MiB])("observes a same-length save during a %i-byte commit", async length => {
+    it.each([3, 10 * MiB])("reconciles a missed same-length save during a %i-byte commit", async length => {
       const { device, runtime, store, vault } = await setup(4 * MiB);
       await vault.save(path, new Uint8Array(length).fill(1));
       const replacement = new Uint8Array(length).fill(2);
@@ -579,8 +665,10 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
         () => vault.save(path, replacement, true),
       );
       expect(device.errors).toEqual([]);
+      await runtime.reconcileOnce();
       const [rows] = await store.readEntries(["all"]);
-      expect(rows[0].pendingHash ?? rows[0].baseHash).toBe(hash(replacement));
+      const [pending] = await store.listDirtyEntries();
+      expect(pending?.hash ?? rows[0].baseHash).toBe(hash(replacement));
       expect(await vault.adapter.readBytes(path)).toEqual(replacement);
     });
   }
@@ -599,7 +687,7 @@ export function snapshots({ setup, protocol, mobile, baseUrl }: Context) {
     let waiting: Promise<unknown> | undefined;
     try {
       await Promise.race([started.promise, scan]);
-      runtime.stopAutoSync();
+      runtime.stopTransfers();
       await expect(scan).rejects.toThrow(/cancelled/i);
       const waits = runtime.admissionMetrics()!.admissionWaits;
       waiting = content.hashFile(budget.limit!, async () => {

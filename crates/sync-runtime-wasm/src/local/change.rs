@@ -1,10 +1,10 @@
 use super::{EventFile, Io};
 use crate::rules::path as valid_path;
-use crate::scheduler::Run;
+use crate::session::Run;
 use js_sys::{Error, Function, Promise};
 use sync_runtime::local::events::dispatch::{Inspection, Kind, Rename, Source};
 use sync_runtime::local::events::{Change, Outcome};
-use sync_runtime::operations::events::{EventHost, QueuedEvent, submit};
+use sync_runtime::session::events::{EventHost, submit};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
@@ -100,7 +100,7 @@ impl EventHost for Run {
     type File = JsValue;
     async fn observe(
         &self,
-        attachment: &sync_runtime::operations::Attachment<crate::operations::Store>,
+        attachment: &sync_runtime::session::Attachment<crate::store::Store>,
         path: String,
         change: Change,
         file: Option<JsValue>,
@@ -111,6 +111,8 @@ impl EventHost for Run {
         let file = file
             .map(|file| self.vault.open_event(file, &path))
             .transpose()?;
+        let index = self.scans.current();
+        let observed_path = path.clone();
         attachment
             .observe(self.engine.event_gate(), path, change, check, |store| {
                 let source = &self.vault;
@@ -119,6 +121,8 @@ impl EventHost for Run {
                     Io::new(source.clone().into(), store, &self.live.budget).with_source(
                         super::EventSource {
                             run: self.clone(),
+                            index,
+                            path: observed_path,
                             initial_size: file.as_ref().map_or(0., EventFile::initial_size),
                             file,
                             purpose,
@@ -131,9 +135,6 @@ impl EventHost for Run {
             })
             .await
     }
-    fn record(&self, event: &QueuedEvent<'_>) -> Result<(), JsValue> {
-        self.app.record(event)
-    }
     fn notify(&self) -> Result<(), JsValue> {
         self.notify_local()
     }
@@ -145,6 +146,16 @@ impl EventHost for Run {
 impl Run {
     pub(crate) fn handle_local_change(self, event: Event, current: Option<Function>) -> Promise {
         let stages = super::Stages::new(self.live.stages.as_ref(), js_sys::Date::now);
+        // Invalidate before any asynchronous event inspection or admission.
+        let index = self.scans.current();
+        if let Ok(path) = valid_path(&event.event_path()) {
+            index.uploads.invalidate(&path);
+        }
+        if event.operation() == "rename"
+            && let Ok(old) = valid_path(&event.old_path())
+        {
+            index.uploads.invalidate(&old);
+        }
         match submit(
             self,
             Incoming {
